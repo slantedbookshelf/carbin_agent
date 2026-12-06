@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+.carbin.sqlite3*
+.carbin.api.sqlite3*
+.carbin.skills.sqlite3*
+carbin.local.toml
+.venv-media/

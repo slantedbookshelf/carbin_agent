@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#141311">
+  <title>Carbin 座舱控制台</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/map.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到座舱控制台</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="#main" aria-label="Carbin 座舱控制台">
+        <span class="brand-mark" aria-hidden="true"><i></i></span>
+        <span>CARBIN</span>
+      </a>
+      <nav class="top-nav" aria-label="控制台导航">
+        <a href="#vehicle">车控</a>
+        <a href="#route">行程</a>
+        <a href="#assistant">座舱助手</a>
+        <a href="#activity">运行轨迹</a>
+      </nav>
+      <div class="system-status">
+        <span id="backend-status" class="backend-status">读取模型配置</span>
+        <span id="connection-status" class="status-chip connection" data-state="loading" role="status">连接中</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="shell" id="main">
+    <header class="workspace-heading">
+      <div>
+        <h1>智能座舱</h1>
+        <p>调节车辆、规划行程，查看每项操作的结果。</p>
+      </div>
+      <span class="simulation-label"><span class="simulation-icon" aria-hidden="true"></span>模拟座舱</span>
+    </header>
+
+    <section class="panel demo-panel" id="demo-settings" aria-labelledby="demo-title" hidden>
+      <header class="panel-heading">
+        <div>
+          <h2 id="demo-title">演示设置</h2>
+          <p id="demo-feedback" role="status">下班回家 · 公司出发</p>
+        </div>
+        <button id="demo-reset" type="button" class="quick-command" disabled>重置场景</button>
+      </header>
+    </section>
+
+    <section class="panel vehicle-panel" id="vehicle" aria-labelledby="vehicle-title">
+      <header class="vehicle-heading">
+        <h2 id="vehicle-title">车辆控制</h2>
+        <p id="vehicle-feedback" role="status">正在读取车辆状态…</p>
+      </header>
+      <div class="vehicle-grid">
+        <div class="vehicle-cell climate-cell">
+          <div class="vehicle-metric">
+            <span class="vehicle-label">空调目标温度</span>
+            <strong class="vehicle-value" id="vehicle-temperature" data-vehicle-field="climate.temperature_c">—</strong>
+          </div>
+          <div class="climate-controls" role="group" aria-label="空调控制">
+            <button class="vehicle-button" id="climate-toggle" type="button" aria-label="空调电源" aria-pressed="false" disabled>—</button>
+            <button class="vehicle-button" type="button" data-climate-step="-1" aria-label="降低空调目标温度" disabled>−</button>
+            <button class="vehicle-button" type="button" data-climate-step="1" aria-label="升高空调目标温度" disabled>+</button>
+          </div>
+        </div>
+        <div class="vehicle-window-grid" role="group" aria-label="车窗开度">
+          <div class="vehicle-cell window-cell" data-vehicle-field="windows.front_left">
+            <label class="vehicle-label" for="window-front-left">主驾车窗</label>
+            <strong class="vehicle-value" data-window-value>—</strong>
+            <input class="window-control" id="window-front-left" data-window="front_left" type="range" min="0" max="100" value="0" disabled>
+          </div>
+          <div class="vehicle-cell window-cell" data-vehicle-field="windows.front_right">
+            <label class="vehicle-label" for="window-front-right">副驾车窗</label>
+            <strong class="vehicle-value" data-window-value>—</strong>
+            <input class="window-control" id="window-front-right" data-window="front_right" type="range" min="0" max="100" value="0" disabled>
+          </div>
+          <div class="vehicle-cell window-cell" data-vehicle-field="windows.rear_left">
+            <label class="vehicle-label" for="window-rear-left">左后车窗</label>
+            <strong class="vehicle-value" data-window-value>—</strong>
+            <input class="window-control" id="window-rear-left" data-window="rear_left" type="range" min="0" max="100" value="0" disabled>
+          </div>
+          <div class="vehicle-cell window-cell" data-vehicle-field="windows.rear_right">
+            <label class="vehicle-label" for="window-rear-right">右后车窗</label>
+            <strong class="vehicle-value" data-window-value>—</strong>
+            <input class="window-control" id="window-rear-right" data-window="rear_right" type="range" min="0" max="100" value="0" disabled>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <div class="workspace-grid">
+      <section class="panel route-panel" id="route" aria-labelledby="route-title">
+        <header class="panel-heading">
+          <div>
+            <div class="route-heading">
+              <h2 id="route-title">行程总览</h2>
+              <span class="route-provider" id="route-provider" hidden></span>
+            </div>
+            <p id="route-applied">提交行程后显示导航确认结果</p>
+          </div>
+          <span id="trip-status" class="status-chip" data-state="idle" role="status">待规划</span>
+        </header>
+
+        <div class="route-tools" id="route-tools" hidden>
+          <dl class="route-metrics" id="route-metrics" aria-label="路线估算" hidden>
+            <div><dt>路线里程</dt><dd id="route-distance">—</dd></div>
+            <div><dt>预计用时</dt><dd id="route-duration">—</dd></div>
+          </dl>
+          <button type="button" class="quick-command route-arrive" id="arrive-button" disabled>模拟到达下一站</button>
+          <p class="route-feedback" id="route-feedback" role="status" hidden></p>
+        </div>
+
+        <div class="route-map">
+          <canvas id="route-map" aria-hidden="true"></canvas>
+          <div class="map-utilities">
+            <span class="map-caption"><span class="map-caption-mark" aria-hidden="true"></span><span id="map-source">路线示意</span></span>
+          </div>
+          <div id="map-empty" class="map-caption-bottom">
+            <span class="map-empty-mark" aria-hidden="true"><i></i></span>
+            <div>
+              <strong id="map-empty-title">等待路线</strong>
+              <span id="map-empty-description">发送出行计划开始</span>
+            </div>
+          </div>
+          <div id="map-active" class="map-caption-bottom map-active" hidden>
+            <span class="map-empty-mark" aria-hidden="true"><i></i></span>
+            <div>
+              <strong><span id="map-origin"></span><span class="map-arrow" aria-hidden="true">→</span><span id="map-destination"></span></strong>
+              <span id="trip-revision"></span>
+            </div>
+          </div>
+        </div>
+
+        <dl class="route-facts">
+          <div><dt>目的地</dt><dd id="destination-value">暂无</dd></div>
+          <div><dt>下一站</dt><dd id="next-stop-value">暂无</dd></div>
+          <div><dt>剩余站点</dt><dd id="remaining-value">0</dd></div>
+        </dl>
+        <ol id="route-stops" class="route-stops" aria-label="行程站点顺序"></ol>
+      </section>
+
+      <section class="panel assistant-panel" id="assistant" aria-labelledby="assistant-title">
+        <header class="panel-heading assistant-heading">
+          <span class="assistant-icon" aria-hidden="true"><i></i></span>
+          <div>
+            <h2 id="assistant-title">座舱助手</h2>
+            <p>车控、行程与车内问答</p>
+          </div>
+        </header>
+        <div class="chat-history" id="chat-history" role="log" aria-live="polite" aria-label="对话记录" tabindex="0">
+          <article class="message" data-role="assistant">
+            <span class="message-author">座舱助手</span>
+            <p class="message-text">你好，想去哪儿？告诉我起点、途经点和目的地，我来帮你规划。</p>
+          </article>
+        </div>
+        <div class="assistant-actions">
+          <div class="quick-actions" aria-label="常用指令">
+            <button type="button" class="quick-command" data-command="空调调到 22 度，副驾车窗开一半">试试控车</button>
+            <button type="button" class="quick-command" id="example-trip" data-command="从公司出发，先去超市再回家"><span aria-hidden="true">↗</span> 示例行程</button>
+            <button type="button" class="quick-command" id="navigate-shortcut" hidden>导航到…</button>
+            <button type="button" class="quick-command" data-command="等会儿下雨吗？">查天气</button>
+            <button type="button" class="quick-command" data-command="/status">行程状态</button>
+          </div>
+          <form id="command-form" class="command-form">
+            <label class="sr-only" for="command-input">输入座舱指令</label>
+            <textarea id="command-input" rows="2" maxlength="1000" placeholder="试试“空调调到 22 度”或输入目的地…" required></textarea>
+            <button id="send-button" class="send-button" type="submit" aria-label="发送"><span>发送</span><span aria-hidden="true">↑</span></button>
+          </form>
+          <div class="assistant-footer">
+            <p id="command-feedback" role="status" aria-live="polite"></p>
+            <span class="keyboard-hint"><kbd>Enter</kbd> 发送</span>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="panel activity-panel" id="activity" aria-labelledby="activity-title">
+      <header class="panel-heading">
+        <div>
+          <h2 id="activity-title">运行轨迹</h2>
+          <p id="run-summary">规划行程后显示执行步骤</p>
+        </div>
+        <div class="run-actions">
+          <button id="resume-button" type="button" class="quick-command" hidden>恢复运行</button>
+          <span id="run-status" class="status-chip" data-state="idle">等待任务</span>
+        </div>
+      </header>
+      <ol class="run-stages" id="run-stages" aria-label="运行阶段">
+        <li data-phase="planning" data-state="pending"><span class="stage-mark"></span><span><strong>规划</strong><small>Lead</small></span></li>
+        <li data-phase="executing" data-state="pending"><span class="stage-mark"></span><span><strong>执行</strong><small>Worker</small></span></li>
+        <li data-phase="reviewing" data-state="pending"><span class="stage-mark"></span><span><strong>审查</strong><small>Security · Critic</small></span></li>
+        <li data-phase="submitting" data-state="pending"><span class="stage-mark"></span><span><strong>提交</strong><small>导航网关</small></span></li>
+      </ol>
+      <section class="task-nodes" aria-labelledby="task-nodes-title">
+        <h3 id="task-nodes-title">任务节点</h3>
+        <p id="task-nodes-empty">当前导航任务暂无节点记录</p>
+        <ol class="task-node-list" id="task-node-list" aria-labelledby="task-nodes-title" hidden></ol>
+      </section>
+      <section class="task-nodes" aria-labelledby="tool-calls-title">
+        <h3 id="tool-calls-title">MCP 与工具调用</h3>
+        <p id="tool-calls-empty" class="trace-empty">暂无工具返回记录</p>
+        <ol class="task-node-list tool-call-list" id="tool-call-list" aria-labelledby="tool-calls-title" hidden></ol>
+      </section>
+      <div class="event-region">
+        <p id="event-empty">暂无运行事件</p>
+        <ol class="event-list" id="event-list" aria-label="最近运行事件"></ol>
+      </div>
+      <details class="vehicle-actions" id="vehicle-actions" hidden>
+        <summary id="vehicle-action-summary">车控回执</summary>
+        <ol class="task-node-list" id="vehicle-action-list" aria-label="最近车控回执"></ol>
+      </details>
+    </section>
+  </main>
+</body>
+</html>

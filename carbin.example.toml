@@ -1,0 +1,20 @@
+# 填写 [model] 后，将 backend 改为 "api" 以默认使用真实模型。
+backend = "fake"
+# db = ".carbin.api.sqlite3"
+
+[model]
+base_url = "https://api.example.com/v1"
+name = ""
+api_key = ""
+timeout_seconds = 30
+json_mode = "json_object"
+
+[navigation]
+amap_key = "" # 高德 Web 服务 API Key，或通过 CARBIN_AMAP_KEY 环境变量提供
+city = "杭州"
+origin = "公司" # 从现有模拟位置发起“导航到某处”时使用
+timeout_seconds = 5
+
+# [navigation.aliases]
+# "公司" = "杭州市民中心"
+# "家" = "杭州东站"
