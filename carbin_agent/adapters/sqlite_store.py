@@ -58,9 +58,13 @@ def _step_record(row: sqlite3.Row) -> StepRecord:
 
 
 class SqliteStore:
-    def __init__(self, path: str | Path) -> None:
+    def __init__(self, path: str | Path, *, memory_mode: bool = False) -> None:
         self._db = sqlite3.connect(path, isolation_level=None)
         self._db.row_factory = sqlite3.Row
+        self._memory_mode = memory_mode
+        if not memory_mode and self._is_memory_database():
+            self._db.close()
+            raise ValueError("此数据库需要通过 --memory 打开")
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.executescript(
             """
@@ -129,11 +133,33 @@ class SqliteStore:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 detail TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS conversations (
+                conversation_id TEXT PRIMARY KEY,
+                media_choice TEXT,
+                clarification TEXT
+            );
+            CREATE TABLE IF NOT EXISTS conversation_turns (
+                turn_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations(conversation_id) ON DELETE CASCADE,
+                text TEXT NOT NULL,
+                reply TEXT,
+                nodes TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE INDEX IF NOT EXISTS conversation_turns_by_conversation ON conversation_turns(conversation_id);
+            CREATE TABLE IF NOT EXISTS media_choices (
+                token TEXT PRIMARY KEY,
+                choice TEXT NOT NULL
+            );
             """
         )
 
     def close(self) -> None:
         self._db.close()
+
+    def _is_memory_database(self) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_schema'"
+        ).fetchone() is not None
 
     @contextmanager
     def read_snapshot(self) -> Iterator[None]:
@@ -145,6 +171,8 @@ class SqliteStore:
     def _write(self) -> Iterator[None]:
         with self._db:
             self._db.execute("BEGIN IMMEDIATE")
+            if not self._memory_mode and self._is_memory_database():
+                raise StoreConflict("此数据库需要通过 --memory 写入")
             yield
 
     def reset_simulation(self) -> None:
@@ -160,6 +188,66 @@ class SqliteStore:
             self._db.execute("DELETE FROM vehicle_receipts")
             self._db.execute("DELETE FROM vehicle_state")
             self._db.execute("DELETE FROM tool_calls")
+            self._db.execute("DELETE FROM conversations")
+            self._db.execute("DELETE FROM media_choices")
+
+    def begin_conversation_turn(self, conversation_id: str, turn_id: str, text: str) -> tuple[str | None, str | None]:
+        with self._write():
+            self._db.execute("INSERT OR IGNORE INTO conversations (conversation_id) VALUES (?)", (conversation_id,))
+            row = self._db.execute(
+                "SELECT media_choice, clarification FROM conversations WHERE conversation_id = ?", (conversation_id,),
+            ).fetchone()
+            self._db.execute(
+                "INSERT INTO conversation_turns (turn_id, conversation_id, text) VALUES (?, ?, ?)",
+                (turn_id, conversation_id, text),
+            )
+            self._db.execute(
+                "DELETE FROM conversation_turns WHERE rowid IN (SELECT rowid FROM conversation_turns "
+                "WHERE conversation_id = ? ORDER BY rowid DESC LIMIT -1 OFFSET 20)", (conversation_id,),
+            )
+        return row["media_choice"], row["clarification"]
+
+    def save_conversation_nodes(self, turn_id: str, nodes: list[dict]) -> None:
+        with self._write():
+            self._db.execute("UPDATE conversation_turns SET nodes = ? WHERE turn_id = ?", (json.dumps(nodes), turn_id))
+
+    def finish_conversation_turn(
+        self, conversation_id: str, turn_id: str, reply: str, media_choice: str | None, clarification: str | None,
+    ) -> None:
+        with self._write():
+            self._db.execute("UPDATE conversation_turns SET reply = ? WHERE turn_id = ?", (reply, turn_id))
+            self._db.execute(
+                "UPDATE conversations SET media_choice = ?, clarification = ? WHERE conversation_id = ?",
+                (media_choice, clarification, conversation_id),
+            )
+
+    def conversation_history(self, conversation_id: str) -> list[dict[str, str]]:
+        rows = self._db.execute(
+            "SELECT text, reply FROM conversation_turns WHERE conversation_id = ? AND reply IS NOT NULL "
+            "ORDER BY rowid DESC LIMIT 6", (conversation_id,),
+        ).fetchall()
+        return [{"user": row["text"][:1000], "assistant": row["reply"][:1000]} for row in reversed(rows)]
+
+    def conversation_nodes(self, conversation_id: str) -> list[dict]:
+        rows = self._db.execute(
+            "SELECT nodes FROM conversation_turns WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 6",
+            (conversation_id,),
+        )
+        return [node for row in rows for node in json.loads(row["nodes"])]
+
+    def save_media_choice(self, token: str, choice: dict) -> None:
+        with self._write():
+            self._db.execute("INSERT INTO media_choices VALUES (?, ?)", (token, _encode(choice)))
+            self._db.execute("DELETE FROM media_choices WHERE rowid IN (SELECT rowid FROM media_choices "
+                             "ORDER BY rowid DESC LIMIT -1 OFFSET 32)")
+
+    def get_media_choice(self, token: str) -> dict | None:
+        row = self._db.execute("SELECT choice FROM media_choices WHERE token = ?", (token,)).fetchone()
+        return json.loads(row["choice"]) if row else None
+
+    def remove_media_choice(self, token: str) -> bool:
+        with self._write():
+            return self._db.execute("DELETE FROM media_choices WHERE token = ?", (token,)).rowcount == 1
 
     def record_tool_call(self, detail: dict) -> None:
         with self._write():
@@ -209,6 +297,7 @@ class SqliteStore:
 
     def apply_vehicle_action(
         self, operation_id: str, tool: str, arguments: dict, updates: dict[str, bool | int],
+        *, expected_revision: int | None = None,
     ) -> dict:
         with self._write():
             row = self._db.execute(
@@ -221,6 +310,8 @@ class SqliteStore:
                 return receipt
 
             state = self.get_vehicle_state()
+            if expected_revision is not None and state["revision"] != expected_revision:
+                raise StoreConflict("车辆状态刚刚发生变化，请重新发出相对调整指令")
             applied_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
             changes = []
             for path, value in updates.items():
@@ -260,36 +351,43 @@ class SqliteStore:
         if run_kind is not None and (not run_kind or timeout_seconds <= 0 or max_attempts < 1):
             raise ValueError("运行类型、期限与尝试预算必须有效")
         with self._write():
-            if previous is None or previous.trip_id != trip.trip_id:
-                if (
-                    self.get_trip() != previous or self.get_trip(trip.trip_id) is not None
-                    or (previous is not None and previous.status not in {"completed", "cancelled"})
-                ):
-                    raise StoreConflict("当前行程尚未结束或已变化")
-            elif (
-                self.get_trip(trip.trip_id) != previous
-                or trip.revision not in {previous.revision, previous.revision + 1}
+            return self._save_trip(previous, trip, run_kind, timeout_seconds, max_attempts, intent)
+
+    def _save_trip(
+        self, previous: Trip | None, trip: Trip, run_kind: str | None,
+        timeout_seconds: float, max_attempts: int, intent: dict | None,
+    ) -> Run | None:
+        """Save the trip and its run inside the caller's write transaction."""
+        if previous is None or previous.trip_id != trip.trip_id:
+            if (
+                self.get_trip() != previous or self.get_trip(trip.trip_id) is not None
+                or (previous is not None and previous.status not in {"completed", "cancelled"})
             ):
-                raise StoreConflict("行程状态或版本已变化")
-            self._db.execute(
-                "INSERT INTO trips (trip_id, state) VALUES (?, ?) "
-                "ON CONFLICT(trip_id) DO UPDATE SET state = excluded.state",
-                (trip.trip_id, _encode(trip.to_dict())),
-            )
-            if run_kind is None:
-                return None
-            task_id = uuid4().hex
-            self._db.execute(
-                "INSERT INTO runs "
-                "(task_id, trip_id, revision, kind, status, deadline_at, max_attempts) "
-                "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
-                (task_id, trip.trip_id, trip.revision, run_kind, time() + timeout_seconds, max_attempts),
-            )
-            detail = {"kind": run_kind, "revision": trip.revision}
-            if intent is not None:
-                detail["intent"] = intent
-            self._event(task_id, "run_created", detail)
-            return self._require_run(task_id)
+                raise StoreConflict("当前行程尚未结束或已变化")
+        elif (
+            self.get_trip(trip.trip_id) != previous
+            or trip.revision not in {previous.revision, previous.revision + 1}
+        ):
+            raise StoreConflict("行程状态或版本已变化")
+        self._db.execute(
+            "INSERT INTO trips (trip_id, state) VALUES (?, ?) "
+            "ON CONFLICT(trip_id) DO UPDATE SET state = excluded.state",
+            (trip.trip_id, _encode(trip.to_dict())),
+        )
+        if run_kind is None:
+            return None
+        task_id = uuid4().hex
+        self._db.execute(
+            "INSERT INTO runs "
+            "(task_id, trip_id, revision, kind, status, deadline_at, max_attempts) "
+            "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+            (task_id, trip.trip_id, trip.revision, run_kind, time() + timeout_seconds, max_attempts),
+        )
+        detail = {"kind": run_kind, "revision": trip.revision}
+        if intent is not None:
+            detail["intent"] = intent
+        self._event(task_id, "run_created", detail)
+        return self._require_run(task_id)
 
     def get_run(self, task_id: str) -> Run | None:
         row = self._db.execute(

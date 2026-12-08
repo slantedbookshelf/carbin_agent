@@ -123,12 +123,13 @@ class ToolGateway:
 
     async def write_vehicle(
         self, role: str, tool: str, arguments: dict[str, Any], operation_id: str,
+        *, expected_revision: int | None = None,
     ) -> dict[str, Any]:
         if role != "runtime":
             raise PermissionError(f"{role} cannot write vehicle state")
         if self._vehicle is None:
             raise ValueError("车辆控制工具未配置")
-        return self._vehicle.execute(tool, arguments, operation_id)
+        return self._vehicle.execute(tool, arguments, operation_id, expected_revision=expected_revision)
 
     async def commit(
         self,

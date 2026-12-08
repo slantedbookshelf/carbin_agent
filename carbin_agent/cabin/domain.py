@@ -28,6 +28,13 @@ class VehicleAction:
 
 
 @dataclass(frozen=True)
+class SongRequest:
+    title: str
+    artist: str | None = None
+    album: str | None = None
+
+
+@dataclass(frozen=True)
 class Command:
     kind: str
     origin: str | None = None
@@ -37,6 +44,8 @@ class Command:
     stop: str | None = None
     vehicle_actions: tuple[VehicleAction, ...] = ()
     vehicle_field: str | None = None
+    song: SongRequest | None = None
+    clarification: Literal["climate_temperature"] | None = None
 
 
 @dataclass(frozen=True)

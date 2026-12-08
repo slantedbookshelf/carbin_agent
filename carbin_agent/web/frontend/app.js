@@ -28,6 +28,8 @@
     const taskNodesEmpty = byId("task-nodes-empty");
     const toolCallList = byId("tool-call-list");
     const toolCallsEmpty = byId("tool-calls-empty");
+    const conversationTrace = byId("conversation-trace");
+    const conversationNodeList = byId("conversation-node-list");
     const eventList = byId("event-list");
     const eventEmpty = byId("event-empty");
     const resumeButton = byId("resume-button");
@@ -43,6 +45,25 @@
     const demoSettings = byId("demo-settings");
     const demoFeedback = byId("demo-feedback");
     const demoReset = byId("demo-reset");
+    const memoryTasks = byId("memory-tasks");
+    const memoryTaskStatus = byId("memory-task-status");
+    const memoryContinue = byId("memory-continue");
+    const memoryProfile = byId("memory-profile");
+    const memoryProfileStatus = byId("memory-profile-status");
+    const memoryLogin = byId("memory-login");
+    const memoryKey = byId("memory-key");
+    const memoryGuest = byId("memory-guest");
+    const memoryAudit = byId("memory-audit");
+    const memoryAuditTask = byId("memory-audit-task");
+    const memoryAuditTurn = byId("memory-audit-turn");
+    const memoryAuditList = byId("memory-audit-list");
+    const memoryAuditRows = new Map();
+    const memoryAuditComponents = {
+        dialogue: "待回复事项", task: "活跃任务", conversation: "对话上下文", focus: "会话焦点",
+        receipt: "导航回执", request: "话轮结果", navigation: "模拟导航", vehicle: "模拟车控",
+        episode: "到访与经历", entity: "实体与别名", preference: "个人偏好",
+    };
+    const memoryTypes = { working: "工作记忆", episodic: "情景记忆", semantic: "语义记忆", preference: "偏好记忆" };
 
     const phaseLabels = {
         planning: "路线规划",
@@ -107,6 +128,7 @@
     let taskNodeRunId;
     const taskNodeRows = new Map();
     const toolCallRows = new Map();
+    const conversationNodeRows = new Map();
     const vehicleActionRows = new Map();
     let toolCallSignature;
     let vehicleActionSignature;
@@ -124,9 +146,13 @@
                 taskAfter: Number.isInteger(saved.taskAfter) ? saved.taskAfter : 0,
                 taskResult: typeof saved.taskResult === "string" ? saved.taskResult : null,
                 demoGeneration: typeof saved.demoGeneration === "string" ? saved.demoGeneration : null,
+                mediaChoice: typeof saved.mediaChoice === "string" ? saved.mediaChoice : null,
+                conversationId: typeof saved.conversationId === "string" ? saved.conversationId : null,
+                memoryToken: typeof saved.memoryToken === "string" ? saved.memoryToken : null,
             };
         } catch {
-            return { messages: [], task: null, taskAfter: 0, taskResult: null, demoGeneration: null };
+            return { messages: [], task: null, taskAfter: 0, taskResult: null, demoGeneration: null,
+                mediaChoice: null, conversationId: null };
         }
     }
 
@@ -175,8 +201,15 @@
         historyNode.scrollTop = historyNode.scrollHeight;
     }
 
-    function addMessage(role, text, area) {
+    function addMessage(role, text, area, persist = true) {
         const message = { role, text, area };
+        if (!persist) {
+            renderMessage(message).dataset.ephemeralMessage = "";
+            const ephemeral = historyNode.querySelectorAll("[data-ephemeral-message]");
+            if (ephemeral.length > 12) ephemeral[0].remove();
+            scrollChat();
+            return;
+        }
         chat.messages.push(message);
         if (chat.messages.length > 60) {
             chat.messages.shift();
@@ -200,6 +233,13 @@
         const trip = state.trip;
         arriveButton.disabled = unavailable || trip?.status !== "active" ||
             trip.applied_revision !== trip.revision || trip.completed.length >= trip.stops.length;
+        if (state.memory_enabled) {
+            arriveButton.disabled ||= !state.memory_tasks.some((task) => task.domain === "navigation" &&
+                task.status === "WAITING_EVENT" && task.reason === "arrival");
+        }
+        memoryContinue.disabled = unavailable;
+        memoryGuest.disabled = unavailable;
+        memoryLogin.querySelector("button").disabled = unavailable;
         climateToggle.disabled = unavailable || !vehicleState;
         for (const button of climateSteps) {
             const next = (vehicleState?.climate.temperature_c ?? 0) + Number(button.dataset.climateStep);
@@ -548,7 +588,16 @@
         if (node.error) {
             detail.push(createText("p", "task-node-error", node.error));
         }
-        if (node.output != null || node.preview != null) {
+        if (node.fields) {
+            const list = document.createElement("dl");
+            list.className = "memory-audit-overview";
+            for (const [name, value] of Object.entries(node.fields)) {
+                const field = document.createElement("div");
+                field.append(createText("dt", "", name), createText("dd", "", String(value)));
+                list.append(field);
+            }
+            detail.push(list);
+        } else if (node.output != null || node.preview != null) {
             const block = document.createElement("section");
             block.className = "trace-detail-block";
             const output = document.createElement("pre");
@@ -670,11 +719,17 @@
 
     function renderState(snapshot) {
         state = snapshot;
+        if (snapshot.memory_token) {
+            resetMemoryChat(snapshot.memory_token, snapshot.conversation_id);
+        }
+        renderMemory(snapshot);
+        renderMemoryAudit(snapshot.memory_audit);
         const generation = state.demo_generation ?? null;
         demoSettings.hidden = generation === null;
         if (chat.demoGeneration !== generation) {
-            Object.assign(chat, { messages: [], task: null, taskAfter: 0, taskResult: null, demoGeneration: generation });
-            historyNode.querySelectorAll("[data-stored-message]").forEach((message) => message.remove());
+            Object.assign(chat, { messages: [], task: null, taskAfter: 0, taskResult: null,
+                demoGeneration: generation, mediaChoice: null, conversationId: null });
+            historyNode.querySelectorAll("[data-stored-message], [data-ephemeral-message]").forEach((message) => message.remove());
             saveChat();
             input.value = "";
             vehicleState = null;
@@ -683,6 +738,10 @@
             setRouteFeedback("", "idle");
             feedback.dataset.state = "idle";
             setText(feedback, "");
+        }
+        if (!chat.conversationId && !chat.mediaChoice && state.conversation_id) {
+            chat.conversationId = state.conversation_id;
+            saveChat();
         }
         setText(backend, state.backend === "api" ? "真实模型" : "规则模型");
         renderVehicle(state.vehicle);
@@ -702,24 +761,135 @@
         }
         renderTaskNodes(state.run, state.task_nodes || []);
         renderToolCalls(state.tool_calls || []);
+        const conversationNodes = state.conversation_nodes || [];
+        renderTraceRows(conversationNodeList, conversationNodeRows, conversationNodes);
+        conversationTrace.hidden = !conversationNodes.length;
         acknowledgeRun(state.run, state.run_summary);
         showConnection("online");
     }
 
+    function resetMemoryChat(token, conversationId) {
+        Object.assign(chat, { messages: [], task: null, taskAfter: 0, taskResult: null, mediaChoice: null,
+            memoryToken: token, conversationId });
+        historyNode.querySelectorAll("[data-stored-message], [data-ephemeral-message]").forEach((message) => message.remove());
+        memoryAuditTask.value = "auto";
+        memoryAuditTurn.value = "all";
+        renderMemoryAudit(null);
+        saveChat();
+    }
+
+    function renderMemory(snapshot) {
+        memoryTasks.hidden = memoryProfile.hidden = !snapshot.memory_enabled;
+        if (!snapshot.memory_enabled) return;
+        const recent = snapshot.memory_tasks || [];
+        const labels = { WAITING_USER: "等待确认", WAITING_EVENT: "等待事件", RUNNING: "执行中", PAUSED: "已暂停" };
+        setText(memoryTaskStatus, recent.map((task) => `${task.goal} · ${labels[task.status] || task.status}`).join("；") || "暂无待办任务");
+        memoryContinue.hidden = !recent.some((task) => task.domain === "navigation" && task.status === "WAITING_USER");
+        setText(memoryProfileStatus, snapshot.memory_driver ? `司机 ${snapshot.memory_driver}` : "游客会话");
+        memoryLogin.hidden = !snapshot.memory_driver_available || Boolean(snapshot.memory_driver);
+        memoryGuest.hidden = !snapshot.memory_driver;
+    }
+
+    function updateAuditOptions(select, options, fallback) {
+        const previous = select.value;
+        if (select.options.length !== options.size || Array.from(options).some(([value, label], index) =>
+            select.options[index].value !== value || select.options[index].textContent !== label)) {
+            select.replaceChildren(...Array.from(options, ([value, label]) => {
+                const option = createText("option", "", label);
+                option.value = value;
+                return option;
+            }));
+        }
+        select.value = options.has(previous) ? previous : fallback;
+    }
+
+    function auditEntrySummary(entry) {
+        if (!entry) return "—";
+        const fields = Object.entries(entry.fields).filter(([name]) => name !== "匹配依据").slice(0, 3);
+        return [entry.title, ...fields.map(([name, value]) => `${name} ${value}`)].join(" · ");
+    }
+
+    function renderMemoryAudit(audit) {
+        memoryAudit.hidden = !audit;
+        if (!audit) {
+            renderTraceRows(memoryAuditList, memoryAuditRows, []);
+            return;
+        }
+        const entries = audit.entries;
+        const taskOptions = new Map([["auto", "跟随最近活动"]]);
+        for (const entry of entries) {
+            const key = entry.task_id || "dialogue";
+            if (taskOptions.has(key)) continue;
+            const domain = entry.domain === "navigation" ? "导航" : "音乐";
+            taskOptions.set(key, entry.task_id ? `${domain} · ${entry.task_label}` : "当前会话 · 对话事项");
+        }
+        updateAuditOptions(memoryAuditTask, taskOptions, "auto");
+        const task = memoryAuditTask.value === "auto" ? (entries[0]?.task_id || "dialogue") : memoryAuditTask.value;
+        const taskEntries = entries.filter((entry) => (entry.task_id || "dialogue") === task);
+        const turnOptions = new Map([["all", "最近话轮"]]);
+        for (const entry of taskEntries) {
+            const key = entry.turn_id || "background";
+            if (turnOptions.has(key)) continue;
+            turnOptions.set(key, entry.turn_id ? `${timeFormat.format(new Date(entry.at * 1000))} · ${entry.title}` : "后台更新");
+        }
+        updateAuditOptions(memoryAuditTurn, turnOptions, "all");
+        memoryAuditTask.disabled = taskOptions.size === 1;
+        memoryAuditTurn.disabled = turnOptions.size === 1;
+        const visible = memoryAuditTurn.value === "all" ? taskEntries : taskEntries.filter((entry) =>
+            (entry.turn_id || "background") === memoryAuditTurn.value);
+        const memoryDescriptions = new Set(visible.filter((entry) => memoryTypes[entry.memory_type])
+            .map((entry) => `${memoryTypes[entry.memory_type]} · ${memoryAuditComponents[entry.component]}`));
+        setText(byId("memory-audit-current"), taskOptions.get(task) || "—");
+        setText(byId("memory-audit-type"), Array.from(memoryDescriptions).join("；") || "—");
+        setText(byId("memory-audit-database"), `${audit.database.engine} · ${audit.database.name}`);
+        setText(byId("memory-audit-read"), auditEntrySummary(visible.find((entry) => entry.direction === "read")));
+        setText(byId("memory-audit-write"), auditEntrySummary(visible.find((entry) => entry.direction === "write")));
+        byId("memory-audit-empty").hidden = visible.length > 0;
+        const labels = { read: "已采用", write: "已写入", live: "状态查询", reuse: "已复用" };
+        renderTraceRows(memoryAuditList, memoryAuditRows, visible.map((entry) => ({
+            id: entry.id,
+            label: entry.title,
+            role: `${memoryTypes[entry.memory_type] || "状态来源"} · ${memoryAuditComponents[entry.component]}`,
+            status: "completed",
+            statusLabel: labels[entry.direction],
+            message: Object.entries(entry.fields).slice(0, 2).map(([name, value]) => `${name} ${value}`).join(" · "),
+            at: entry.at,
+            fields: entry.fields,
+        })));
+    }
+
     async function request(path, options = {}) {
+        if (chat.memoryToken) {
+            options.headers = { ...options.headers, "X-Carbin-Session": chat.memoryToken };
+        }
         const response = await fetch(path, options);
         const payload = await response.json().catch(() => null);
         if (!response.ok || !payload) {
-            throw new Error(payload?.error || "座舱服务暂时无法响应");
+            const error = new Error(payload?.error || "座舱服务暂时无法响应");
+            error.status = response.status;
+            throw error;
         }
         return payload;
     }
 
+    function downloadMemory(data) {
+        const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "carbin-personal-memory.json";
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
     function refreshState() {
         if (!refreshInFlight) {
-            refreshInFlight = request("/api/state", {
+            const query = chat.conversationId ? `?conversation_id=${encodeURIComponent(chat.conversationId)}` : "";
+            refreshInFlight = request(`/api/state${query}`, {
                 cache: "no-store", signal: AbortSignal.timeout(8000),
-            }).then(renderState).catch(() => {
+            }).then(renderState).catch((error) => {
+                if (error.status === 403 && chat.memoryToken) resetMemoryChat(null, null);
                 showConnection("offline");
             }).finally(() => {
                 refreshInFlight = null;
@@ -752,9 +922,17 @@
             const result = await request(path, {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ ...body, demo_generation: generation }),
+                body: JSON.stringify({ ...body, demo_generation: generation,
+                    ...(path === "/api/commands" ? { conversation_id: chat.conversationId,
+                        media_choice: chat.conversationId ? null : chat.mediaChoice,
+                        ...(state.memory_enabled ? { request_id: crypto.randomUUID().replaceAll("-", ""),
+                            expected_run_id: state.run?.task_id || null } : {}) } : {}) }),
             });
             if (resetting || generation !== state.demo_generation) return false;
+            if (path === "/api/commands") {
+                chat.conversationId = result.conversation_id || chat.conversationId;
+                chat.mediaChoice = result.media_choice || null;
+            }
             if (result.task_id) {
                 if (result.task_id !== chat.task) {
                     chat.taskResult = null;
@@ -780,7 +958,9 @@
                     setVehicleFeedback("车控指令已处理，面板显示最新状态", "success");
                 }
             }
-            addMessage(summary?.outcome === "failed" ? "error" : "assistant", message, replyArea);
+            addMessage(summary?.outcome === "failed" || result.dialogue_failed ? "error" : "assistant",
+                message, replyArea, !result.personal_memory);
+            if (result.memory_export) downloadMemory(result.memory_export);
             if (routeAction || result.task_id) {
                 setRouteFeedback("", "idle");
             }
@@ -855,7 +1035,8 @@
             return;
         }
         input.value = "";
-        addMessage("user", text);
+        const personal = state.memory_enabled && /^(?:\/memory(?:\s|$)|记住|我(?:的家|家|最喜欢|喜欢|习惯)|家(?:在|改到|搬到))/.test(text);
+        addMessage("user", text, undefined, !personal);
         const generation = state.demo_generation;
         const sent = await perform("/api/commands", { text }, "正在处理指令…");
         if (!sent && !resetting && generation === state.demo_generation && !input.value) {
@@ -907,6 +1088,39 @@
             void perform("/api/resume", { task_id: state.run.task_id }, "正在恢复任务…");
         }
     });
+    memoryContinue.addEventListener("click", () => {
+        if (!submitting && !resetting) void perform("/api/commands", { text: "/continue" }, "正在继续导航…", "route");
+    });
+    async function changeMemoryProfile(key) {
+        if (submitting || resetting) return;
+        resetting = true;
+        updateControls();
+        try {
+            await refreshInFlight;
+            const result = await request("/api/memory/session", {
+                method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ key }),
+            });
+            resetMemoryChat(result.memory_token, result.conversation_id);
+            await refreshState();
+        } catch (error) {
+            setText(memoryProfileStatus, error.message);
+        } finally {
+            resetting = false;
+            updateControls();
+        }
+    }
+    memoryLogin.addEventListener("submit", (event) => {
+        event.preventDefault();
+        const key = memoryKey.value;
+        memoryKey.value = "";
+        void changeMemoryProfile(key);
+    });
+    memoryGuest.addEventListener("click", () => void changeMemoryProfile(null));
+    memoryAuditTask.addEventListener("change", () => {
+        memoryAuditTurn.value = "all";
+        renderMemoryAudit(state.memory_audit);
+    });
+    memoryAuditTurn.addEventListener("change", () => renderMemoryAudit(state.memory_audit));
     demoReset.addEventListener("click", async () => {
         if (demoReset.disabled || !state.demo_generation) return;
         const generation = state.demo_generation;

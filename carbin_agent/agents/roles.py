@@ -7,7 +7,7 @@ import shlex
 from collections.abc import Awaitable, Callable
 from typing import Any, Protocol
 
-from ..cabin.domain import Approval, Candidate, Command, Trip, VehicleAction
+from ..cabin.domain import Approval, Candidate, Command, SongRequest, Trip, VehicleAction
 from ..skills.critic import navigation_rule_applies
 from .task_access import TaskAuthorization, WorkerAuthorizationRequest, WorkerTask
 from .task_summary import TaskOutcomeView, TaskSummary
@@ -90,6 +90,8 @@ def interpret_vehicle(text: str) -> Command | None:
 class ModelPort(Protocol):
     async def interpret(self, text: str, trip: LeadView | None) -> Command: ...
 
+    async def reply_chat(self, text: str, history: list[dict[str, str]]) -> str: ...
+
     async def plan(self, trip: LeadView) -> tuple[str, ...]: ...
 
     async def review_security(self, view: SecurityReviewView) -> Approval: ...
@@ -99,11 +101,15 @@ class ModelPort(Protocol):
 
 class LeadAgent:
     def __init__(self, model: ModelPort) -> None:
+        self._model = model
         self._interpret = model.interpret
         self._plan = model.plan
 
     async def interpret(self, text: str, view: LeadView | None) -> Command:
         return await self._interpret(text, view)
+
+    async def reply_chat(self, text: str, history: list[dict[str, str]]) -> str:
+        return await self._model.reply_chat(text, history)
 
     async def plan(self, view: LeadView) -> tuple[str, ...]:
         return await self._plan(view)
@@ -181,9 +187,21 @@ class FakeModel:
             return self._terminal_command(value)
         if vehicle_command := interpret_vehicle(value):
             return vehicle_command
+        song = re.fullmatch(
+            r"(?:请|帮我|我想)?(?:播放|听|放)(?:(?P<artist>[^《》]+?)的)?\s*《(?P<title>[^《》]+)》[。！!]?", value,
+        )
+        if song:
+            artist = song["artist"]
+            return Command("media_play_song", song=SongRequest(song["title"].strip(), artist.strip() if artist else None))
         if navigation_command := interpret_direct_navigation(value):
             return navigation_command
         value = value.rstrip("。！？?!").replace("，", ",")
+        if re.fullmatch(r"(?:请|帮我)?(?:把)?空调(?:温度)?调(?:一下|一调)", value):
+            return Command("clarify", clarification="climate_temperature")
+        if value in {"你好", "你好啊", "嗨", "哈喽", "早上好", "晚上好", "谢谢", "有点累", "我累了"} or re.search(
+            r"^(?:我)?(?:今天)?加班|^(?:路上)?有点无聊|讲个(?:冷)?笑话$", value,
+        ):
+            return Command("chat")
         if value in {"状态", "现在去哪", "现在去哪里", "当前行程"}:
             return Command("status")
         if value in {"取消导航", "取消行程", "取消这趟行程", "停止导航"}:
@@ -213,6 +231,17 @@ class FakeModel:
             if all(normalized):
                 return Command("start", origin=route[1].strip(), stops=normalized)
         return Command("unknown")
+
+    async def reply_chat(self, text: str, history: list[dict[str, str]]) -> str:
+        if "笑话" in text:
+            return "为什么日历总是很受欢迎？因为它每天都有约。"
+        if "累" in text and any("加班" in turn["user"] for turn in history):
+            return "刚才你说今天加班到很晚，难怪现在有点累。慢慢来，先缓一缓。"
+        if "加班" in text or "累" in text:
+            return "辛苦了，忙了一天，终于可以缓口气了。"
+        if "谢谢" in text:
+            return "不客气，我在呢。"
+        return "你好，我在。今天过得怎么样？"
 
     async def plan(self, trip: LeadView | Trip) -> tuple[str, ...]:
         return ("map", "traffic") if trip.status == "active" else ()

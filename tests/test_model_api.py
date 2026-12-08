@@ -171,6 +171,19 @@ class ModelAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(security.candidate_digest, candidate.digest)
         self.assertEqual(critic.candidate_digest, candidate.digest)
 
+    async def test_chat_generation_uses_a_separate_prompt_and_only_dialogue_context(self):
+        model = self.model()
+        history = [{"user": "加班到很晚", "assistant": "辛苦了"}]
+        self.respond({"kind": "chat"})
+        self.respond({"reply": "加班到这么晚，难怪你有点累。"})
+        self.assertEqual((await model.interpret("有点累", None)).kind, "chat")
+        self.assertIn("加班", await model.reply_chat("有点累", history))
+        _, _, routing = self.calls.get_nowait()
+        _, _, generation = self.calls.get_nowait()
+        self.assertNotEqual(routing["messages"][0], generation["messages"][0])
+        self.assertEqual(json.loads(generation["messages"][1]["content"]), {"text": "有点累", "history": history})
+        self.assertTrue(self.calls.empty())
+
     async def test_colloquial_navigation_uses_model_and_accepts_implicit_origin(self):
         utterance = "导航到中国政法大学海淀的校区"
         destination = "中国政法大学海淀校区"

@@ -3,14 +3,17 @@
 import argparse
 import asyncio
 from contextlib import closing, nullcontext
+import json
+import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
 
 from .adapters.sqlite_store import SqliteStore
+from .adapters.memory_store import MemoryStore
 from .agents.roles import FakeModel, ModelPort
 from .agents.tools import MapProvider
-from .bootstrap import build
+from .bootstrap import build, build_memory
 from .cabin.demo_replay import replay_home_trip, run_demo
 from .cabin.navigation_summary import describe_run
 from .cabin.workflow import CabinCommands, TripWorkflow
@@ -87,6 +90,8 @@ async def interactive(store: SqliteStore, commands: CabinCommands, workflow: Tri
 
 
 async def run_cli(args: argparse.Namespace) -> int:
+    if getattr(args, "memory", False):
+        return await run_memory(args)
     if args.demo:
         if args.db is None:
             with TemporaryDirectory(prefix="carbin-demo-") as directory:
@@ -192,12 +197,84 @@ async def _run_cabin(
     return 0
 
 
+async def run_memory(args: argparse.Namespace) -> int:
+    database = args.db or Path(".carbin.memory.sqlite3")
+    if args.web:
+        from .web.server import run_web
+
+        key = os.environ.get("CARBIN_MEMORY_DRIVER_KEY") if args.memory_driver else None
+        if args.memory_driver and (not key or not 12 <= len(key) <= 512):
+            raise ValueError("Web 司机模式需要设置 12 到 512 字符的 CARBIN_MEMORY_DRIVER_KEY")
+        await run_web(database, FakeModel(), backend="fake", model_timeout=5, run_timeout=30, port=args.port,
+                      memory_mode=True, memory_driver=args.memory_driver, memory_key=key)
+        return 0
+
+    with closing(MemoryStore(database)) as store:
+        manager = build_memory(store)
+        session, _ = store.open_session(args.memory_driver)
+        background: set[asyncio.Task] = set()
+
+        def schedule(owner, task_id, run_id, turn_id=None):
+            task = asyncio.create_task(manager.drive(owner, task_id, run_id, turn_id))
+            background.add(task)
+            return task
+
+        async def perform(text: str) -> None:
+            for owner, task_id in store.expire_tasks():
+                run = store.stop_navigation(owner, task_id, expired=True)
+                if run:
+                    schedule(owner, task_id, run.task_id)
+            reply = await manager.submit(session, text)
+            if "memory_export" in reply:
+                print(json.dumps(reply["memory_export"], ensure_ascii=False, indent=2))
+            else:
+                print(reply["message"])
+            if reply["task_id"]:
+                task = schedule(session, reply["memory_task_id"], reply["task_id"], reply["turn_id"])
+                if args.command or args.resume:
+                    await task
+                    run = store.get_run(reply["task_id"])
+                    if run is not None:
+                        print(describe_run(run, store))
+
+        if args.command or args.resume:
+            try:
+                await perform(args.command or "/resume")
+            finally:
+                await asyncio.gather(*background)
+            return 0
+
+        print("座舱记忆演示。/tasks 查看任务，/continue 确认续程，/resume 恢复，/quit 退出。")
+        try:
+            while True:
+                text = (await asyncio.to_thread(input, "> ")).strip()
+                if text == "/quit":
+                    break
+                if text:
+                    try:
+                        await perform(text)
+                    except (ValueError, RuntimeError, TimeoutError) as error:
+                        print(f"指令未完成：{error}")
+                finished = {task for task in background if task.done()}
+                for task in finished:
+                    if not task.cancelled() and task.exception():
+                        print(f"运行错误：{task.exception()}")
+                background.difference_update(finished)
+        except EOFError:
+            pass
+        finally:
+            await asyncio.gather(*background)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="智能座舱 Agent 模拟运行")
     parser.add_argument("--db", type=Path, help="SQLite 数据库路径")
     parser.add_argument("--skill-db", type=Path, help="为当前座舱启用独立的 Critic Skill 数据库")
     parser.add_argument("--backend", choices=("fake", "api"), help="覆盖本地配置中的模型后端")
     parser.add_argument("--port", type=int, default=8765, help="本地 Web 端口，默认 8765")
+    parser.add_argument("--memory", action="store_true", help="启用离线工作记忆与分段导航预览")
+    parser.add_argument("--memory-driver", help="本地模拟司机档案名称，用于跨会话恢复")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--demo", action="store_true", help="回放改线和导航恢复场景")
     modes.add_argument("--command", help="执行一条指令后退出")
@@ -207,6 +284,13 @@ def main() -> int:
     modes.add_argument("--web-demo", action="store_true", help="用独立临时数据库启动可重置的座舱演示")
     modes.add_argument("--replay", action="store_true", help="验证组合行程及重置后的重复回放")
     args = parser.parse_args()
+    if args.memory_driver is not None and (not args.memory or not 1 <= len(args.memory_driver.strip()) <= 64):
+        parser.error("--memory-driver 需要 --memory 和 1 到 64 字符的司机名称")
+    if args.memory_driver:
+        args.memory_driver = args.memory_driver.strip()
+    if args.memory and (args.backend == "api" or args.skill_db is not None or args.demo or args.web_demo
+                        or args.replay or args.check_model):
+        parser.error("--memory 使用离线模拟器，可与 --web、--command 或 --resume 一起使用")
     if args.demo and args.backend == "api":
         parser.error("--demo 使用离线模型，请用 --backend api 启动交互或单次命令")
     if args.check_model and args.backend == "fake":

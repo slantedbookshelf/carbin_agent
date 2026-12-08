@@ -4,21 +4,28 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from concurrent.futures import CancelledError
 from dataclasses import asdict
+from hmac import compare_digest
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import socket
 from typing import Any
+from urllib.parse import parse_qs
 from uuid import uuid4
 
 from ..adapters.model_api import ModelAPIError
+from ..adapters.memory_store import MemoryStore, Session
 from ..adapters.sqlite_store import Run, SqliteStore, StoreConflict, TERMINAL_RUN_STATUSES
 from ..agents.roles import ModelPort
 from ..agents.tools import MapProvider
-from ..bootstrap import build
+from ..bootstrap import build, build_memory
+from ..cabin.conversation import ConversationTurn
+from ..cabin.media import MediaCommands
 from ..cabin.navigation_summary import summarize_navigation
 from ..cabin.task_trace import build_task_nodes
+from ..mcp.media_client import connect_media
 from ..skills.evolution import SkillStore
 
 
@@ -33,6 +40,7 @@ _ASSETS = {
 _MAX_BODY_BYTES = 16_384
 _MAX_COMMAND_LENGTH = 1_000
 _EVENT_LIMIT = 80
+_CONVERSATION_ID = re.compile(r"[0-9a-f]{32}")
 _CONTENT_SECURITY_POLICY = (
     "default-src 'self'; script-src 'self'; style-src 'self'; "
     "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
@@ -58,6 +66,9 @@ class _CabinApplication:
         default_origin: str = "公司",
         demo_mode: bool = False,
         skills: SkillStore | None = None,
+        media: MediaCommands | None = None,
+        memory_driver: str | None = None,
+        memory_key: str | None = None,
     ) -> None:
         self.store = store
         self.backend = backend
@@ -66,12 +77,17 @@ class _CabinApplication:
         self.commands, self.workflow = build(
             store, model, model_timeout=model_timeout, run_timeout=run_timeout,
             map_provider=map_provider, default_origin=default_origin, skills=skills,
+            media=media,
         )
         self._requests: set[asyncio.Task] = set()
         self._runs: dict[str, asyncio.Task] = {}
+        self._turns: set[str] = set()
         self.demo_generation = uuid4().hex if demo_mode else None
         self._reset_task: asyncio.Task | None = None
         self._closing = False
+        self.memory = build_memory(store) if isinstance(store, MemoryStore) else None
+        self.memory_driver = memory_driver
+        self.memory_key = memory_key
 
     async def invoke(
         self, action: Callable[..., Awaitable[dict]], *arguments: Any, demo_generation: object = None,
@@ -89,23 +105,40 @@ class _CabinApplication:
         finally:
             self._requests.discard(request)
 
-    async def state(self) -> dict:
+    async def state(self, conversation_id: str | None = None, token: str | None = None) -> dict:
+        session = None
+        new_token = None
+        if self.memory:
+            if token:
+                session = self.memory.session(token)
+            else:
+                session, new_token = self.memory.store.open_session()
+            conversation_id = session.session_id
+            for expired, task_id in self.memory.store.expire_tasks():
+                run = self.memory.store.stop_navigation(expired, task_id, expired=True)
+                if run:
+                    self._schedule_memory(expired, task_id, run.task_id)
         with self.store.read_snapshot():
-            trip = self.store.get_trip()
+            trip = self.memory.store.trip_for(session) if self.memory else self.store.get_trip()
             run = self.store.latest_run(trip.trip_id) if trip else None
             summary = summarize_navigation(self.store, run) if run else None
             events = self.store.get_events(run.task_id) if run else []
             nodes = build_task_nodes(
                 self.store, run, summary, events=events, active=run.task_id in self._runs,
             ) if run else []
-            return {
+            conversation_nodes = self.store.conversation_nodes(conversation_id) if conversation_id else []
+            for node in conversation_nodes:
+                if node["status"] == "running" and node["turn_id"] not in (self.memory.turns if self.memory else self._turns):
+                    node.update(status="interrupted", message="话轮未记录结果")
+            snapshot = {
                 "trip": trip.to_dict() if trip else None,
                 "run": asdict(run) if run else None,
                 "run_summary": summary.to_dict() if summary is not None else None,
                 "task_nodes": nodes,
+                "conversation_nodes": conversation_nodes,
                 "events": events[-_EVENT_LIMIT:],
-                "tool_calls": self.store.recent_tool_calls(),
-                "vehicle_actions": self.store.recent_vehicle_actions(),
+                "tool_calls": [] if self.memory else self.store.recent_tool_calls(),
+                "vehicle_actions": [] if self.memory else self.store.recent_vehicle_actions(),
                 "vehicle": self.store.get_vehicle_state(),
                 "navigation_provider": self.navigation_provider,
                 "navigation_origin": self.navigation_origin,
@@ -113,20 +146,52 @@ class _CabinApplication:
                 "backend": self.backend,
                 "can_resume": bool(run and self._can_resume(run)),
                 "demo_generation": self.demo_generation,
+                "conversation_id": conversation_id or uuid4().hex,
             }
+            if self.memory:
+                snapshot.update(memory_tasks=self.memory.store.tasks(session, active_only=True), memory_enabled=True,
+                                memory_audit=self.memory.store.memory_audit(session),
+                                memory_driver_available=bool(self.memory_driver),
+                                memory_driver=session.scope.removeprefix("driver:") if session.scope.startswith("driver:") else None)
+                if new_token:
+                    snapshot["memory_token"] = new_token
+            return snapshot
 
-    async def submit(self, text: str) -> dict:
-        submission = await self.commands.submit(text)
+    async def submit(self, text: str, media_choice: str | None = None, conversation_id: str | None = None,
+                     token: str | None = None, request_id: str | None = None, expected_run_id: str | None = None) -> dict:
+        if self.memory:
+            session = self.memory.session(token)
+            response = await self.memory.submit(session, text, request_id, expected_run_id=expected_run_id)
+            if response["task_id"] and not response.get("replayed"):
+                self._schedule_memory(session, response["memory_task_id"], response["task_id"], response["turn_id"])
+            return response | {"conversation_id": session.session_id}
+        turn = ConversationTurn(self.store, conversation_id or uuid4().hex, text)
+        self._turns.add(turn.turn_id)
+        try:
+            submission = await self.commands.submit(text, media_choice if conversation_id is None else None, turn=turn)
+        finally:
+            self._turns.discard(turn.turn_id)
         if submission.task_id:
             self._schedule(submission.task_id)
-        response = {"message": submission.message, "task_id": submission.task_id}
+        response = {"message": submission.message, "task_id": submission.task_id,
+                    "conversation_id": turn.conversation_id, "turn_id": turn.turn_id}
         if submission.vehicle_result is not None:
             response["vehicle_result"] = submission.vehicle_result
         if submission.summary is not None:
             response["summary"] = submission.summary.to_dict()
+        if turn.media_choice is not None:
+            response["media_choice"] = turn.media_choice
+        if submission.dialogue_failed:
+            response["dialogue_failed"] = True
         return response
 
-    async def resume(self, task_id: str | None) -> dict:
+    async def resume(self, task_id: str | None, token: str | None = None) -> dict:
+        if self.memory:
+            session = self.memory.session(token)
+            active = self.memory.store.tasks(session, active_only=True, domain="navigation")
+            if not active or (task_id and active[0]["run_id"] != task_id):
+                raise StoreConflict("当前会话没有可恢复的导航")
+            return await self.submit("/resume", token=token)
         trip = self.store.get_trip()
         current_run = self.store.latest_run(trip.trip_id) if trip else None
         if (
@@ -137,6 +202,26 @@ class _CabinApplication:
             raise StoreConflict("当前没有可恢复的运行")
         self._schedule(current_run.task_id)
         return {"message": "正在恢复行程任务", "task_id": current_run.task_id}
+
+    async def memory_session(self, key: str | None, token: str | None) -> dict:
+        if key is not None and (self.memory_key is None or not compare_digest(key.encode(), self.memory_key.encode())):
+            raise PermissionError("司机凭据无效")
+        if token:
+            self.memory.store.revoke_session(self.memory.session(token))
+        session, new_token = self.memory.store.open_session(self.memory_driver if key is not None else None)
+        return {"memory_token": new_token, "conversation_id": session.session_id}
+
+    def _schedule_memory(self, session: Session, task_id: str, run_id: str, turn_id: str | None = None) -> None:
+        if run_id in self._runs:
+            return
+
+        async def drive() -> None:
+            try:
+                await self.memory.drive(session, task_id, run_id, turn_id)
+            finally:
+                self._runs.pop(run_id, None)
+
+        self._runs[run_id] = asyncio.create_task(drive(), name=f"cabin-memory-{run_id}")
 
     def _can_resume(self, run: Run) -> bool:
         return run.status not in TERMINAL_RUN_STATUSES and run.task_id not in self._runs
@@ -220,9 +305,13 @@ class _CabinHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         if not self._check_origin():
             return
-        path = self.path.partition("?")[0]
+        path, _, query = self.path.partition("?")
         if path == "/api/state":
-            self._call(self.server.application.state)
+            identifiers = parse_qs(query, keep_blank_values=True).get("conversation_id")
+            if identifiers is not None and (len(identifiers) != 1 or not _CONVERSATION_ID.fullmatch(identifiers[0])):
+                self._error(HTTPStatus.BAD_REQUEST, "会话标识无效")
+                return
+            self._call(self.server.application.state, identifiers[0] if identifiers else None, self._memory_token())
             return
         asset = _ASSETS.get(path)
         if asset is None:
@@ -241,7 +330,7 @@ class _CabinHandler(BaseHTTPRequestHandler):
             return
         path = self.path.partition("?")[0]
         app = self.server.application
-        if path not in {"/api/commands", "/api/resume"} and (
+        if path not in {"/api/commands", "/api/resume"} and not (path == "/api/memory/session" and app.memory) and (
             path != "/api/demo/reset" or app.demo_generation is None
         ):
             self._error(HTTPStatus.NOT_FOUND, "未找到接口")
@@ -255,15 +344,40 @@ class _CabinHandler(BaseHTTPRequestHandler):
             if not isinstance(text, str) or not 1 <= len(text.strip()) <= _MAX_COMMAND_LENGTH:
                 self._error(HTTPStatus.BAD_REQUEST, "请输入 1 到 1000 个字符的指令")
                 return
-            self._call(app.submit, text.strip(), demo_generation=generation)
+            media_choice = data.get("media_choice")
+            if media_choice is not None and (not isinstance(media_choice, str) or len(media_choice) != 32):
+                self._error(HTTPStatus.BAD_REQUEST, "音乐候选标识无效")
+                return
+            conversation_id = data.get("conversation_id")
+            if conversation_id is not None and (
+                not isinstance(conversation_id, str) or not _CONVERSATION_ID.fullmatch(conversation_id)
+            ):
+                self._error(HTTPStatus.BAD_REQUEST, "会话标识无效")
+                return
+            request_id, expected_run_id = data.get("request_id"), data.get("expected_run_id")
+            if any(value is not None and (not isinstance(value, str) or not _CONVERSATION_ID.fullmatch(value))
+                   for value in (request_id, expected_run_id)):
+                self._error(HTTPStatus.BAD_REQUEST, "请求或路线标识无效")
+                return
+            self._call(app.submit, text.strip(), media_choice, conversation_id, self._memory_token(),
+                       request_id, expected_run_id, demo_generation=generation)
         elif path == "/api/resume":
             task_id = data.get("task_id")
             if task_id is not None and (not isinstance(task_id, str) or not task_id.strip()):
                 self._error(HTTPStatus.BAD_REQUEST, "运行标识无效")
                 return
-            self._call(app.resume, task_id, demo_generation=generation)
+            self._call(app.resume, task_id, self._memory_token(), demo_generation=generation)
+        elif path == "/api/memory/session":
+            key = data.get("key")
+            if key is not None and (not isinstance(key, str) or not 1 <= len(key) <= 512):
+                self._error(HTTPStatus.BAD_REQUEST, "司机凭据格式无效")
+                return
+            self._call(app.memory_session, key, self._memory_token())
         else:
             self._call(app.reset_demo, demo_generation=generation)
+
+    def _memory_token(self) -> str | None:
+        return self.headers.get("X-Carbin-Session")
 
     def _check_origin(self) -> bool:
         host = self.headers.get("Host", "").lower()
@@ -321,6 +435,8 @@ class _CabinHandler(BaseHTTPRequestHandler):
             self._error(HTTPStatus.CONFLICT, "请求已中断，请刷新座舱状态")
         except StoreConflict as error:
             self._error(HTTPStatus.CONFLICT, str(error))
+        except PermissionError as error:
+            self._error(HTTPStatus.FORBIDDEN, str(error))
         except (ModelAPIError, ConnectionError) as error:
             self._error(HTTPStatus.BAD_GATEWAY, str(error))
         except ValueError as error:
@@ -365,16 +481,21 @@ async def run_web(
     default_origin: str = "公司",
     demo_mode: bool = False,
     skills: SkillStore | None = None,
+    memory_mode: bool = False,
+    memory_driver: str | None = None,
+    memory_key: str | None = None,
 ) -> None:
-    store = SqliteStore(db)
+    store = MemoryStore(db) if memory_mode else SqliteStore(db)
     try:
         application = _CabinApplication(
             store, model, backend=backend, model_timeout=model_timeout, run_timeout=run_timeout,
             map_provider=map_provider, default_origin=default_origin, demo_mode=demo_mode, skills=skills,
+            media=None if demo_mode or memory_mode else MediaCommands(lambda: connect_media(db), store),
+            memory_driver=memory_driver, memory_key=memory_key,
         )
         loop = asyncio.get_running_loop()
         try:
-            server = _CabinServer(port, application, loop, 2 * model_timeout + 10)
+            server = _CabinServer(port, application, loop, 2 * model_timeout + 19)
         except OSError as error:
             raise RuntimeError(
                 f"无法监听 127.0.0.1:{port}。请检查端口占用，或用 --port 指定其他端口。"

@@ -2,11 +2,14 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
+import re
 from typing import Any, Protocol
 from uuid import uuid4
 
 from ..adapters.amap import PlaceConfirmationRequired
+from ..adapters.model_api import ModelAPIError
 from ..adapters.sqlite_store import Run, StoreConflict
 from ..agents.roles import CriticAgent, LeadAgent, ModelPort, SecurityAgent, WorkerAgent
 from ..agents.runtime import OperationRunner, OperationStore, StepFailed
@@ -16,7 +19,9 @@ from ..agents.tools import ToolGateway
 from ..agents.views import CriticReviewView, LeadView, SecurityReviewView
 from ..skills.critic import NAVIGATION
 from ..skills.evolution import SkillStore, validate_artifact
-from .domain import Approval, Candidate, Command, Trip, VEHICLE_WINDOW_LABELS
+from .conversation import ConversationTurn
+from .domain import Approval, Candidate, Command, Trip, VehicleAction, VEHICLE_WINDOW_LABELS
+from .media import MediaCommands
 from .tool_trace import ToolCallStore, trace_tool_call
 from .vehicle import validate_vehicle_action
 
@@ -65,12 +70,15 @@ class Submission:
     task_id: str | None = None
     vehicle_result: dict[str, Any] | None = None
     summary: TaskSummary | None = None
+    media_choice: str | None = None
+    dialogue_failed: bool = False
 
 
 class CabinCommands:
     def __init__(
         self, store: TripStore, model: ModelPort, tools: ToolGateway, *,
         model_timeout: float = 5, run_timeout: float = 30, default_origin: str = "公司",
+        media: MediaCommands | None = None,
     ) -> None:
         self.store = store
         self.lead = LeadAgent(model)
@@ -78,89 +86,153 @@ class CabinCommands:
         self.model_timeout = model_timeout
         self.run_timeout = run_timeout
         self.default_origin = default_origin
+        self.media = media
         self._input_lock = asyncio.Lock()
 
-    async def submit(self, text: str) -> Submission:
+    async def submit(
+        self, text: str, media_choice: str | None = None, *, turn: ConversationTurn | None = None,
+    ) -> Submission:
         async with self._input_lock:
-            trip = self.store.get_trip()
-            command = await asyncio.wait_for(
-                self.lead.interpret(text, LeadView.from_trip(trip)), timeout=self.model_timeout
+            if turn is not None:
+                turn.start()
+                turn.media_choice = turn.media_choice or media_choice
+                media_choice = turn.media_choice
+            result = await self._dispatch(text, media_choice, turn)
+            if turn is not None and not result.dialogue_failed:
+                turn.finish(result.message)
+            return result
+
+    async def _dispatch(
+        self, text: str, media_choice: str | None, turn: ConversationTurn | None,
+    ) -> Submission:
+        if media_choice is not None and self.media is not None:
+            choice = await self.media.select(media_choice, text)
+            if choice is not None:
+                if turn is not None:
+                    with turn.step("接续歌曲选择") as step:
+                        step["message"] = choice.message.splitlines()[0]
+                    turn.media_choice = choice.choice
+                return Submission(choice.message, media_choice=choice.choice)
+        trip = self.store.get_trip()
+        with turn.step("识别意图") if turn is not None else nullcontext({}) as step:
+            value = re.fullmatch(r"(?:调(?:到|成)\s*)?([+-]?\d{1,3})\s*(?:度|℃|°C)?(?:吧)?[。！!]?", text.strip())
+            if turn is not None and turn.clarification == "climate_temperature" and value is not None:
+                action = VehicleAction("vehicle_set_climate", {"temperature_c": int(value[1])})
+                command = Command("vehicle_control", vehicle_actions=(action,))
+            else:
+                command = await asyncio.wait_for(
+                    self.lead.interpret(text, LeadView.from_trip(trip)), timeout=self.model_timeout
+                )
+            step["output"] = {"intent": command.kind}
+
+        if command.kind == "chat":
+            return await self._reply_chat(text, turn)
+        if command.kind == "clarify" and command.clarification == "climate_temperature":
+            if turn is not None:
+                if self.media is not None:
+                    self.media.discard(media_choice)
+                turn.media_choice = None
+                turn.clarification = command.clarification
+            return Submission("想把空调调到多少度？")
+
+        if command.kind == "media_play_song" and command.song is not None:
+            if self.media is None:
+                return Submission("当前座舱入口尚未连接网易云音乐。")
+            reply = await self.media.play(command.song, media_choice)
+            if turn is not None:
+                turn.media_choice = reply.choice
+                if reply.choice is not None:
+                    turn.clarification = None
+            return Submission(reply.message, media_choice=reply.choice)
+
+        if command.kind == "vehicle_control":
+            result = await self._apply_vehicle(command)
+            if turn is not None and any("temperature_c" in action.arguments for action in command.vehicle_actions):
+                turn.clarification = None
+            return result
+        if command.kind == "vehicle_status":
+            return await self._get_vehicle(command.vehicle_field)
+
+        if command.kind == "start":
+            origin = command.origin or (trip.completed[-1] if trip and trip.completed else self.default_origin)
+            if trip and trip.status in {"active", "cancelling"}:
+                latest = self.store.latest_run(trip.trip_id)
+                if not (
+                    trip.status == "active" and trip.applied_revision is None
+                    and latest and latest.revision == trip.revision and latest.status == "failed"
+                ):
+                    raise ValueError("已有进行中的行程，请先改线或取消")
+                updated = replace(Trip.start(trip.trip_id, origin, command.stops), revision=trip.revision + 1)
+            else:
+                updated = Trip.start(uuid4().hex, origin, command.stops)
+            run = self.store.save_trip(
+                trip, updated, run_kind="route", timeout_seconds=self.run_timeout,
+                intent={"kind": command.kind, "origin": command.origin, "stops": list(command.stops)},
             )
+            assert run is not None
+            return Submission("已收到，正在规划路线", run.task_id)
 
-            if command.kind == "vehicle_control":
-                return await self._apply_vehicle(command)
-            if command.kind == "vehicle_status":
-                return await self._get_vehicle(command.vehicle_field)
+        if command.kind == "weather":
+            return await self.weather(command.stop, trip)
 
-            if command.kind == "start":
-                origin = command.origin or (trip.completed[-1] if trip and trip.completed else self.default_origin)
-                if trip and trip.status in {"active", "cancelling"}:
-                    latest = self.store.latest_run(trip.trip_id)
-                    if not (
-                        trip.status == "active" and trip.applied_revision is None
-                        and latest and latest.revision == trip.revision and latest.status == "failed"
-                    ):
-                        raise ValueError("已有进行中的行程，请先改线或取消")
-                    updated = replace(Trip.start(trip.trip_id, origin, command.stops), revision=trip.revision + 1)
-                else:
-                    updated = Trip.start(uuid4().hex, origin, command.stops)
-                run = self.store.save_trip(
-                    trip, updated, run_kind="route", timeout_seconds=self.run_timeout,
-                    intent={"kind": command.kind, "origin": command.origin, "stops": list(command.stops)},
-                )
-                assert run is not None
-                return Submission("已收到，正在规划路线", run.task_id)
+        if command.kind == "status":
+            return Submission(format_trip(self.store.get_trip()))
 
-            if command.kind == "weather":
-                region = command.stop or (trip.completed[-1] if trip and trip.completed else None)
-                region = region or (trip.origin if trip else "当前位置")
-                weather = await self._read_tool("weather", {"region": region})
-                return Submission(
-                    f"{weather['region']}天气：{weather['summary']}，{weather['temperature_c']}°C"
-                )
+        if command.kind == "unknown":
+            return Submission("可以和我聊聊天，也可以告诉我你想去哪、想听哪首歌，或怎么调整空调和车窗。")
+        if trip is None:
+            raise ValueError("当前没有行程")
 
-            if command.kind == "status":
-                return Submission(format_trip(self.store.get_trip()))
+        # Route acknowledgement can arrive while the intent adapter is running.
+        previous = self.store.get_trip()
+        if previous is None or (
+            previous.trip_id, previous.revision, previous.completed
+        ) != (trip.trip_id, trip.revision, trip.completed):
+            raise StoreConflict("行程已变化，请重新确认指令")
 
-            if command.kind == "unknown":
-                return Submission("请说明想调整的行程或车辆设置。例如“空调调到 22 度”，也可输入 /help 查看可用指令。")
-            if trip is None:
-                raise ValueError("当前没有行程")
+        if command.kind == "replace_stop":
+            updated = previous.replace_stop(command.old_stop or "", command.new_stop or "")
+            run = self.store.save_trip(
+                previous, updated, run_kind="route", timeout_seconds=self.run_timeout,
+                intent={"kind": command.kind, "old_stop": command.old_stop, "new_stop": command.new_stop},
+            )
+            assert run is not None
+            return Submission("已收到，正在重新规划", run.task_id)
+        if command.kind == "cancel":
+            updated = previous.request_cancel()
+            run = self.store.save_trip(
+                previous, updated, run_kind="cancel", timeout_seconds=self.run_timeout,
+                intent={"kind": command.kind},
+            )
+            assert run is not None
+            return Submission("已收到，正在取消导航", run.task_id)
+        if command.kind == "arrive":
+            updated = previous.arrive(command.stop or "")
+            self.store.save_trip(previous, updated)
+            return Submission(format_trip(updated))
+        raise ValueError(f"未知指令类型 {command.kind}")
 
-            # Route acknowledgement can arrive while the intent adapter is running.
-            previous = self.store.get_trip()
-            if previous is None or (
-                previous.trip_id, previous.revision, previous.completed
-            ) != (trip.trip_id, trip.revision, trip.completed):
-                raise StoreConflict("行程已变化，请重新确认指令")
+    async def weather(self, stop: str | None, trip: Trip | None) -> Submission:
+        region = stop or (trip.completed[-1] if trip and trip.completed else None)
+        region = region or (trip.origin if trip else "当前位置")
+        weather = await self._read_tool("weather", {"region": region})
+        return Submission(f"{weather['region']}天气：{weather['summary']}，{weather['temperature_c']}°C")
 
-            if command.kind == "replace_stop":
-                updated = previous.replace_stop(command.old_stop or "", command.new_stop or "")
-                run = self.store.save_trip(
-                    previous, updated, run_kind="route", timeout_seconds=self.run_timeout,
-                    intent={"kind": command.kind, "old_stop": command.old_stop, "new_stop": command.new_stop},
-                )
-                assert run is not None
-                return Submission("已收到，正在重新规划", run.task_id)
-            if command.kind == "cancel":
-                updated = previous.request_cancel()
-                run = self.store.save_trip(
-                    previous, updated, run_kind="cancel", timeout_seconds=self.run_timeout,
-                    intent={"kind": command.kind},
-                )
-                assert run is not None
-                return Submission("已收到，正在取消导航", run.task_id)
-            if command.kind == "arrive":
-                updated = previous.arrive(command.stop or "")
-                self.store.save_trip(previous, updated)
-                return Submission(format_trip(updated))
-            raise ValueError(f"未知指令类型 {command.kind}")
+    async def _reply_chat(self, text: str, turn: ConversationTurn | None) -> Submission:
+        try:
+            with turn.step("生成闲聊回复") if turn is not None else nullcontext({}) as step:
+                history = turn.history() if turn is not None else []
+                reply = await asyncio.wait_for(self.lead.reply_chat(text, history), timeout=self.model_timeout)
+                step["message"] = reply[:100]
+        except (TimeoutError, ConnectionError, ModelAPIError):
+            return Submission("刚才没能生成回复，可以再试一次。", dialogue_failed=True)
+        return Submission(reply)
 
     async def _read_tool(self, tool: str, arguments: dict) -> dict:
         with trace_tool_call(self.store, "local", "Lead", tool) as returned:
             return returned(await asyncio.wait_for(self.tools.read("lead", tool, arguments), timeout=5))
 
-    async def _apply_vehicle(self, command: Command) -> Submission:
+    async def _apply_vehicle(self, command: Command, *, expected_revision: int | None = None) -> Submission:
         actions = command.vehicle_actions
         if not actions:
             raise ValueError("请指定需要调整的空调或车窗设置")
@@ -168,10 +240,11 @@ class CabinCommands:
 
         receipts = []
         reason = reason_code = None
+        write_options = {} if expected_revision is None else {"expected_revision": expected_revision}
         try:
             for action in actions:
                 receipt = await asyncio.wait_for(
-                    self.tools.write_vehicle("runtime", action.tool, action.arguments, uuid4().hex),
+                    self.tools.write_vehicle("runtime", action.tool, action.arguments, uuid4().hex, **write_options),
                     timeout=5,
                 )
                 receipts.append(receipt)

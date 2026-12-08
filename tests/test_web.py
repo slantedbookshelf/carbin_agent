@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -12,6 +12,7 @@ from carbin_agent.adapters.amap import PlaceConfirmationRequired
 from carbin_agent.adapters.sqlite_store import SqliteStore, TERMINAL_RUN_STATUSES
 from carbin_agent.agents.roles import FakeModel
 from carbin_agent.cabin.domain import Trip
+from carbin_agent.cabin.media import MediaCommands
 from carbin_agent.mcp.trace import record_calls
 from carbin_agent.skills.critic import NAVIGATION, baseline
 from carbin_agent.skills.evolution import SkillStore
@@ -233,6 +234,90 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(failed["error"], "需要空调参数")
         self.assertIsNone(failed["result"])
+
+    async def test_music_request_passes_song_and_artist_and_can_select_a_returned_version(self):
+        calls = []
+
+        @asynccontextmanager
+        async def connect():
+            async def call(tool, arguments):
+                calls.append((tool, arguments))
+                if tool == "media_get_state":
+                    return {"status": "playing", "title": "七里香", "artist": "周杰伦"}
+                if "reference" in arguments:
+                    return {"status": "submitted", "id": arguments["reference"]}
+                return {"status": "ambiguous", "candidates": [
+                    {"id": "10", "artists": ["周杰伦"], "album": "专辑 A"},
+                    {"id": "11", "artists": ["周杰伦"], "album": "专辑 B"},
+                ]}
+            yield call
+
+        self.server.application.commands.media = MediaCommands(connect, self.store)
+        reply = await self.api("/api/commands", {"text": "我想听周杰伦的《七里香》"})
+        self.assertEqual(calls, [("media_play_song", {"title": "七里香", "artist": "周杰伦"})])
+        self.assertIn("2. 专辑 B", reply["message"])
+        self.assertIsNone(reply["task_id"])
+        conversation_id = reply["conversation_id"]
+        chat = await self.api("/api/commands", {"text": "你好", "conversation_id": conversation_id})
+        self.assertEqual(chat["media_choice"], reply["media_choice"])
+        self.assertEqual(len(calls), 1)
+        self.server.application.commands.media = MediaCommands(connect, self.store)
+        selected = await self.api("/api/commands", {"text": "第二个", "conversation_id": conversation_id})
+        self.assertEqual(calls[1:], [("media_play_song", {"reference": "11"}), ("media_get_state", {})])
+        self.assertIn("网易云正在播放周杰伦的《七里香》", selected["message"])
+        self.assertNotIn("media_choice", selected)
+        again = await self.api("/api/commands", {"text": "第二个", "media_choice": reply["media_choice"]})
+        self.assertIn("已失效", again["message"])
+        self.assertEqual(len(calls), 3)
+
+    async def test_chat_keeps_context_by_conversation_and_resumes_a_climate_question(self):
+        first = await self.api("/api/commands", {"text": "今天加班很晚"})
+        conversation = {"conversation_id": first["conversation_id"]}
+        other = await self.api("/api/commands", {"text": "有点累"})
+        self.assertNotIn("刚才你说", other["message"])
+        self.assertNotEqual(other["conversation_id"], first["conversation_id"])
+
+        followed = await self.api("/api/commands", {**conversation, "text": "有点累"})
+        self.assertIn("加班到很晚", followed["message"])
+        state = await self.api(f"/api/state?conversation_id={first['conversation_id']}")
+        nodes = [node for node in state["conversation_nodes"] if node["turn_id"] == followed["turn_id"]]
+        self.assertEqual([(node["label"], node["status"]) for node in nodes],
+                         [("识别意图", "completed"), ("生成闲聊回复", "completed")])
+        self.assertEqual(nodes[0]["output"], {"intent": "chat"})
+        self.assertNotIn(other["turn_id"], {node["turn_id"] for node in state["conversation_nodes"]})
+        self.assertEqual(state["vehicle_actions"], [])
+
+        clarify = await self.api("/api/commands", {**conversation, "text": "把空调调一下"})
+        self.assertIn("多少度", clarify["message"])
+        await self.api("/api/commands", {**conversation, "text": "你好"})
+        control = await self.api("/api/commands", {**conversation, "text": "22 度"})
+        self.assertEqual(control["vehicle_result"]["state"]["climate"]["temperature_c"], 22)
+
+    async def test_chat_failure_is_visible_while_running_and_after_timeout(self):
+        app = self.server.application
+        started, release = asyncio.Event(), asyncio.Event()
+        conversation = (await self.api("/api/state"))["conversation_id"]
+
+        async def fail_reply(text, history):
+            started.set()
+            await release.wait()
+            raise TimeoutError
+
+        with patch.object(app.commands.lead, "reply_chat", fail_reply):
+            request = asyncio.create_task(self.api("/api/commands", {"conversation_id": conversation, "text": "你好"}))
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                state = await self.api(f"/api/state?conversation_id={conversation}")
+                self.assertEqual(state["conversation_nodes"][-1]["status"], "running")
+            finally:
+                release.set()
+                reply = await request
+
+        self.assertTrue(reply["dialogue_failed"])
+        state = await self.api(f"/api/state?conversation_id={conversation}")
+        self.assertEqual(state["conversation_nodes"][-1]["status"], "failed")
+        self.assertEqual(state["conversation_nodes"][-1]["error"], "模型请求超时")
+        self.assertEqual(self.store.conversation_history(conversation), [])
 
     async def test_critic_skill_is_visible_during_the_review_and_in_its_result(self):
         app = self.server.application

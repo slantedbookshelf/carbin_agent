@@ -53,6 +53,7 @@ class _VehicleStore(Protocol):
 
     def apply_vehicle_action(
         self, operation_id: str, tool: str, arguments: dict[str, Any], updates: dict[str, bool | int],
+        *, expected_revision: int | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -65,10 +66,13 @@ class VehicleControls:
 
     def execute(
         self, tool: str, arguments: dict[str, Any], operation_id: str | None = None,
+        *, expected_revision: int | None = None,
     ) -> dict[str, Any]:
         updates = validate_vehicle_action(tool, arguments)
         if operation_id is None:
             operation_id = uuid4().hex
         if not isinstance(operation_id, str) or not operation_id.strip() or len(operation_id) > 128:
             raise ValueError("动作 ID 需要是 1–128 个字符的非空文本")
-        return self._store.apply_vehicle_action(operation_id, tool, arguments, updates)
+        if expected_revision is None:
+            return self._store.apply_vehicle_action(operation_id, tool, arguments, updates)
+        return self._store.apply_vehicle_action(operation_id, tool, arguments, updates, expected_revision=expected_revision)

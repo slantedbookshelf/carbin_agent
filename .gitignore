@@ -3,5 +3,9 @@ __pycache__/
 .carbin.sqlite3*
 .carbin.api.sqlite3*
 .carbin.skills.sqlite3*
+.carbin.memory.sqlite3*
 carbin.local.toml
 .venv-media/
+README.md
+docs/
+dataset/

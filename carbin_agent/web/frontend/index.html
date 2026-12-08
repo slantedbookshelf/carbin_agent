@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#141311">
+  <meta name="theme-color" content="#101720">
   <title>Carbin 座舱控制台</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/map.js" defer></script>
@@ -140,6 +140,10 @@
           <div><dt>剩余站点</dt><dd id="remaining-value">0</dd></div>
         </dl>
         <ol id="route-stops" class="route-stops" aria-label="行程站点顺序"></ol>
+        <div id="memory-tasks" hidden>
+          <p id="memory-task-status" role="status"></p>
+          <button type="button" class="quick-command" id="memory-continue" hidden>确认继续导航</button>
+        </div>
       </section>
 
       <section class="panel assistant-panel" id="assistant" aria-labelledby="assistant-title">
@@ -150,6 +154,15 @@
             <p>车控、行程与车内问答</p>
           </div>
         </header>
+        <div id="memory-profile" hidden>
+          <p id="memory-profile-status" role="status"></p>
+          <form id="memory-login" hidden>
+            <label for="memory-key">本地司机凭据</label>
+            <input id="memory-key" type="password" maxlength="512" autocomplete="off" required>
+            <button type="submit" class="quick-command">切换到司机</button>
+          </form>
+          <button type="button" class="quick-command" id="memory-guest" hidden>切换到游客</button>
+        </div>
         <div class="chat-history" id="chat-history" role="log" aria-live="polite" aria-label="对话记录" tabindex="0">
           <article class="message" data-role="assistant">
             <span class="message-author">座舱助手</span>
@@ -199,10 +212,32 @@
         <p id="task-nodes-empty">当前导航任务暂无节点记录</p>
         <ol class="task-node-list" id="task-node-list" aria-labelledby="task-nodes-title" hidden></ol>
       </section>
+      <section class="task-nodes" id="memory-audit" aria-labelledby="memory-audit-title" hidden>
+        <h3 id="memory-audit-title">记忆使用</h3>
+        <div class="memory-audit-filters">
+          <label for="memory-audit-task">任务</label>
+          <select id="memory-audit-task"></select>
+          <label for="memory-audit-turn">话轮</label>
+          <select id="memory-audit-turn"></select>
+        </div>
+        <dl class="memory-audit-overview">
+          <div><dt>当前查看</dt><dd id="memory-audit-current"></dd></div>
+          <div><dt>记忆类型</dt><dd id="memory-audit-type"></dd></div>
+          <div><dt>存储</dt><dd id="memory-audit-database"></dd></div>
+          <div><dt>最近有效检索</dt><dd id="memory-audit-read"></dd></div>
+          <div><dt>最近写入</dt><dd id="memory-audit-write"></dd></div>
+        </dl>
+        <p id="memory-audit-empty" class="trace-empty">暂无记忆使用记录</p>
+        <ol class="task-node-list tool-call-list" id="memory-audit-list" aria-label="记忆读写明细" hidden></ol>
+      </section>
       <section class="task-nodes" aria-labelledby="tool-calls-title">
         <h3 id="tool-calls-title">MCP 与工具调用</h3>
         <p id="tool-calls-empty" class="trace-empty">暂无工具返回记录</p>
         <ol class="task-node-list tool-call-list" id="tool-call-list" aria-labelledby="tool-calls-title" hidden></ol>
+      </section>
+      <section class="task-nodes" aria-labelledby="conversation-nodes-title" id="conversation-trace" hidden>
+        <h3 id="conversation-nodes-title">对话节点</h3>
+        <ol class="task-node-list tool-call-list" id="conversation-node-list" aria-labelledby="conversation-nodes-title"></ol>
       </section>
       <div class="event-region">
         <p id="event-empty">暂无运行事件</p>

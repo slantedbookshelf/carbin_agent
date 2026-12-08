@@ -4,7 +4,11 @@
   const context = canvas?.getContext("2d");
   if (!context) return;
 
-  const orange = "#f6a971";
+  const style = getComputedStyle(canvas);
+  const routeColor = style.getPropertyValue("--accent").trim();
+  const labelColor = style.getPropertyValue("--text").trim();
+  const routeOutline = "#0e1622";
+  const blockColors = ["#23303e", "#202936", "#263545", "#222e3b", "#243240", "#202b37", "#283747"];
   const source = document.querySelector("#map-source");
   let trip = null;
   let navigation = null;
@@ -27,11 +31,11 @@
     context.rotate(angle);
     for (let x = -width; x < width; x += cellX) {
       for (let y = -height; y < height; y += cellY) {
-        const index = Math.abs(Math.floor(x / cellX) * 13 + Math.floor(y / cellY) * 7) % 7;
-        context.fillStyle = ["#29251e", "#251f19", "#2c2821", "#25221d", "#2a251f", "#231f19", "#302922"][index];
+        const index = Math.abs(Math.floor(x / cellX) * 13 + Math.floor(y / cellY) * 7) % blockColors.length;
+        context.fillStyle = blockColors[index];
         context.fillRect(x + 2, y + 2, cellX - 4, cellY - 4);
         if ((index === 1 || index === 5) && cellX > 27) {
-          context.strokeStyle = "#342d24";
+          context.strokeStyle = "#354658";
           context.lineWidth = 1;
           context.strokeRect(x + 6, y + 6, cellX - 12, cellY - 12);
         }
@@ -42,8 +46,8 @@
 
   function drawNetwork(width, height) {
     const shade = context.createLinearGradient(0, height, width, 0);
-    shade.addColorStop(0, "#1d1a15");
-    shade.addColorStop(1, "#30281f");
+    shade.addColorStop(0, "#182331");
+    shade.addColorStop(1, "#26364a");
     context.fillStyle = shade;
     context.fillRect(0, 0, width, height);
     const scale = Math.max(.66, Math.min(width / 690, 1.35));
@@ -52,18 +56,18 @@
 
     const road = (coords, wide, color) => {
       const points = coords.map(([x, y]) => [x * width, y * height]);
-      line(points, "#1e1a15", wide + 3);
+      line(points, "#17212d", wide + 3);
       line(points, color, wide);
     };
     context.lineCap = "round";
     context.lineJoin = "round";
-    road([[.03, 1.09], [.21, .86], [.34, .79], [.40, .67], [.48, .60], [.54, .43], [.63, .38], [.75, .13], [.88, -.02]], 12, "#4b3d2d");
-    road([[-.05, .43], [.12, .45], [.28, .54], [.41, .54], [.50, .44], [.64, .44], [.71, .38], [.83, .39], [1.03, .51]], 9, "#4b3c2d");
-    road([[.12, -.04], [.21, .13], [.24, .36], [.34, .51], [.48, .73], [.59, .77], [.70, 1.02]], 6, "#45382c");
-    road([[-.05, .79], [.23, .69], [.32, .58], [.44, .57], [.51, .55], [.60, .51], [.69, .50], [.78, .35], [1.04, .28]], 5, "#534330");
-    road([[.63, -.04], [.64, .17], [.72, .24], [.86, .28], [.90, .46], [.96, .57], [1.02, .74]], 6, "#483a2c");
-    road([[.53, 1.03], [.56, .87], [.65, .72], [.75, .65], [.89, .62], [1.02, .58]], 6, "#3e3328");
-    road([[-.01, .25], [.18, .28], [.33, .25], [.45, .26], [.58, .18], [.69, .14], [1.01, -.03]], 4, "#43372b");
+    road([[.03, 1.09], [.21, .86], [.34, .79], [.40, .67], [.48, .60], [.54, .43], [.63, .38], [.75, .13], [.88, -.02]], 12, "#40556d");
+    road([[-.05, .43], [.12, .45], [.28, .54], [.41, .54], [.50, .44], [.64, .44], [.71, .38], [.83, .39], [1.03, .51]], 9, "#40556d");
+    road([[.12, -.04], [.21, .13], [.24, .36], [.34, .51], [.48, .73], [.59, .77], [.70, 1.02]], 6, "#3b4e63");
+    road([[-.05, .79], [.23, .69], [.32, .58], [.44, .57], [.51, .55], [.60, .51], [.69, .50], [.78, .35], [1.04, .28]], 5, "#465a70");
+    road([[.63, -.04], [.64, .17], [.72, .24], [.86, .28], [.90, .46], [.96, .57], [1.02, .74]], 6, "#3c5066");
+    road([[.53, 1.03], [.56, .87], [.65, .72], [.75, .65], [.89, .62], [1.02, .58]], 6, "#35475c");
+    road([[-.01, .25], [.18, .28], [.33, .25], [.45, .26], [.58, .18], [.69, .14], [1.01, -.03]], 4, "#394b60");
   }
 
   function pointAlong(points, fraction) {
@@ -88,9 +92,9 @@
   function drawMarker([x, y], radius, completed) {
     context.beginPath();
     context.arc(x, y, radius, 0, Math.PI * 2);
-    context.fillStyle = completed ? orange : "#2a1e16";
+    context.fillStyle = completed ? routeColor : routeOutline;
     context.fill();
-    context.strokeStyle = orange;
+    context.strokeStyle = routeColor;
     context.lineWidth = 2;
     context.stroke();
   }
@@ -100,9 +104,9 @@
     const route = [
       [.17, .66], [.23, .65], [.32, .58], [.46, .57], [.60, .51], [.69, .50], [.78, .35], [.87, .32],
     ].map(([x, y]) => [x * width, y * height]);
-    line(route, "#22160f", 12);
+    line(route, routeOutline, 12);
     if (trip.applied_revision == null) context.setLineDash([6, 6]);
-    line(route, orange, 4);
+    line(route, routeColor, 4);
     context.setLineDash([]);
 
     const completed = trip.completed?.length || 0;
@@ -148,12 +152,12 @@
 
   function drawRouteGrid(width, height) {
     const shade = context.createLinearGradient(0, height, width, 0);
-    shade.addColorStop(0, "#1a1815");
-    shade.addColorStop(1, "#25221d");
+    shade.addColorStop(0, "#16212f");
+    shade.addColorStop(1, "#212e3f");
     context.fillStyle = shade;
     context.fillRect(0, 0, width, height);
-    for (let x = 20; x < width; x += 40) line([[x, 0], [x, height]], "#332d25", 1);
-    for (let y = 20; y < height; y += 40) line([[0, y], [width, y]], "#332d25", 1);
+    for (let x = 20; x < width; x += 40) line([[x, 0], [x, height]], "#304158", 1);
+    for (let y = 20; y < height; y += 40) line([[0, y], [width, y]], "#304158", 1);
   }
 
   function drawPlaceLabel([x, y], name, offset, width) {
@@ -163,10 +167,10 @@
     const textWidth = Math.min(maxWidth, context.measureText(name).width);
     const left = Math.max(8, Math.min(x - textWidth / 2, width - textWidth - 8));
     context.lineJoin = "round";
-    context.strokeStyle = "#25211c";
+    context.strokeStyle = routeOutline;
     context.lineWidth = 4;
     context.strokeText(name, left, y + offset, maxWidth);
-    context.fillStyle = "#faeadb";
+    context.fillStyle = labelColor;
     context.fillText(name, left, y + offset, maxWidth);
   }
 
@@ -183,8 +187,8 @@
     context.lineJoin = "round";
     context.lineCap = "round";
     const route = points.map(project);
-    line(route, "#22160f", 10);
-    line(route, orange, 4);
+    line(route, routeOutline, 10);
+    line(route, routeColor, 4);
 
     const start = stations[0] || { location: points[0], name: trip.origin };
     const finish = stations.length > 1 ? stations.at(-1) : { location: points.at(-1), name: trip.stops.at(-1) };
