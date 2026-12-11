@@ -5,11 +5,15 @@ from __future__ import annotations
 import re
 import shlex
 from collections.abc import Awaitable, Callable
-from typing import Any, Protocol
+from dataclasses import replace
+from typing import Any, Protocol, TypeVar
 
 from ..cabin.domain import Approval, Candidate, Command, SongRequest, Trip, VehicleAction
+from ..cabin.intent import IntentBatch, IntentContext
+from ..cabin.intent_compat import compound_clauses, legacy_intents, offline_semantics
+from ..cabin.knowledge import KnowledgeAnswer, KnowledgeSource
 from ..skills.critic import navigation_rule_applies
-from .task_access import TaskAuthorization, WorkerAuthorizationRequest, WorkerTask
+from .task_access import TaskAuthorization, ToolTask, WorkerAuthorizationRequest, WorkerTask, authorize_navigation_read
 from .task_summary import TaskOutcomeView, TaskSummary
 from .views import CriticReviewView, LeadView, SecurityReviewView
 
@@ -91,6 +95,8 @@ class ModelPort(Protocol):
     async def interpret(self, text: str, trip: LeadView | None) -> Command: ...
 
     async def reply_chat(self, text: str, history: list[dict[str, str]]) -> str: ...
+    async def answer_knowledge(self, question: str, sources: tuple[KnowledgeSource, ...]) -> KnowledgeAnswer: ...
+    async def review_knowledge(self, question: str, answer: KnowledgeAnswer, sources: tuple[KnowledgeSource, ...]) -> bool: ...
 
     async def plan(self, trip: LeadView) -> tuple[str, ...]: ...
 
@@ -108,8 +114,48 @@ class LeadAgent:
     async def interpret(self, text: str, view: LeadView | None) -> Command:
         return await self._interpret(text, view)
 
+    async def understand(
+        self, text: str, view: LeadView | None, context: IntentContext | None = None,
+    ) -> tuple[IntentBatch, Command | None]:
+        structured = getattr(self._model, "interpret_intents", None)
+        if text.lstrip().startswith("/"):
+            command = await self.interpret(text, view)
+        elif structured is not None:
+            command = interpret_vehicle(text)
+            if command is None or (len(command.vehicle_actions) > 1 and any(c[2] for c in compound_clauses(text))):
+                return await structured(text, view, context), None
+        else:
+            if batch := offline_semantics(text, context):
+                return batch, None
+            if isinstance(self._model, FakeModel) and (batch := await self._offline_compound(text, view)):
+                return batch, None
+            command = await self.interpret(text, view)
+        return legacy_intents(command, text), command
+
+    async def _offline_compound(self, text: str, view: LeadView | None) -> IntentBatch | None:
+        clauses = compound_clauses(text)
+        if len(clauses) < 2 or (not any(after for _, _, after in clauses) and interpret_vehicle(text) is not None):
+            return None
+        intents = []
+        for start, end, after in clauses:
+            phrase = text[start:end].strip()
+            if not intents:
+                phrase = phrase.removeprefix("先").lstrip()
+            batch = offline_semantics(phrase, None)
+            if batch is None:
+                batch = legacy_intents(await self.interpret(phrase, view), phrase)
+            if len(batch.intents) != 1 or batch.intents[0].action is None:
+                return None
+            intent = batch.intents[0]
+            intents.append(replace(intent, id=f"i{len(intents) + 1}", source_span=(start, end),
+                                   depends_on=(intents[-1].id,) if after and intents else ()))
+        return IntentBatch(tuple(intents))
+
     async def reply_chat(self, text: str, history: list[dict[str, str]]) -> str:
         return await self._model.reply_chat(text, history)
+
+    async def answer_knowledge(self, question: str, sources: tuple[KnowledgeSource, ...]) -> KnowledgeAnswer:
+        return await self._model.answer_knowledge(question, sources)
 
     async def plan(self, view: LeadView) -> tuple[str, ...]:
         return await self._plan(view)
@@ -133,9 +179,12 @@ class LeadAgent:
         return TaskSummary(view.outcome, message, view.completed, view.pending, view.reason, view.reason_code)
 
 
+_WorkerInput = TypeVar("_WorkerInput", ToolTask, WorkerTask)
+
+
 class WorkerAgent:
     async def execute(
-        self, task: WorkerTask, reader: Callable[[WorkerTask], Awaitable[dict[str, Any]]],
+        self, task: _WorkerInput, reader: Callable[[_WorkerInput], Awaitable[dict[str, Any]]],
     ) -> dict[str, Any]:
         return await reader(task)
 
@@ -145,8 +194,12 @@ class SecurityAgent:
         self._review = model.review_security
 
     def authorize(self, request: WorkerAuthorizationRequest) -> TaskAuthorization:
-        allowed = request.tool in {"map", "traffic"} and request.revision > 0 and request.stop_count > 0
-        return TaskAuthorization(request.task_digest, allowed, "" if allowed else "子任务超出导航取证授权范围")
+        return authorize_navigation_read(request)
+
+    def authorize_tool(self, task: ToolTask) -> TaskAuthorization:
+        from .tools import authorize_cabin_tool
+
+        return authorize_cabin_tool(task)
 
     async def review(self, view: SecurityReviewView) -> Approval:
         return await self._review(view)
@@ -157,6 +210,13 @@ class CriticAgent:
         self._review = model.review_critic
         self._review_with_skill = getattr(model, "review_critic_with_skill", None)
         self.skill_evaluator = getattr(model, "skill_evaluator", None)
+        self._review_knowledge = getattr(model, "review_knowledge", None)
+
+    def review_tool(self, check: Callable[[], bool]) -> bool:
+        return check()
+
+    async def review_knowledge(self, question: str, answer: KnowledgeAnswer, sources: tuple[KnowledgeSource, ...]) -> bool:
+        return self._review_knowledge is not None and await self._review_knowledge(question, answer, sources)
 
     async def review(self, view: CriticReviewView, skill: dict | None = None) -> Approval:
         if skill is None:
@@ -206,7 +266,7 @@ class FakeModel:
             return Command("status")
         if value in {"取消导航", "取消行程", "取消这趟行程", "停止导航"}:
             return Command("cancel")
-        if re.fullmatch(
+        if value in {"查天气", "查询天气", "看看天气"} or re.fullmatch(
             r"(?:等会儿|等一下|待会儿|一会儿|现在|今天|这里)?(?:的)?"
             r"(?:天气(?:怎么样|如何)?|(?:会|要)?下雨吗|会不会下雨)(?:呢)?",
             value,
@@ -232,6 +292,7 @@ class FakeModel:
                 return Command("start", origin=route[1].strip(), stops=normalized)
         return Command("unknown")
 
+    # async def 定义协程函数，异步编程
     async def reply_chat(self, text: str, history: list[dict[str, str]]) -> str:
         if "笑话" in text:
             return "为什么日历总是很受欢迎？因为它每天都有约。"
@@ -243,10 +304,17 @@ class FakeModel:
             return "不客气，我在呢。"
         return "你好，我在。今天过得怎么样？"
 
+    async def answer_knowledge(self, question: str, sources: tuple[KnowledgeSource, ...]) -> KnowledgeAnswer:
+        return KnowledgeAnswer(None)
+
+    async def review_knowledge(self, question: str, answer: KnowledgeAnswer, sources: tuple[KnowledgeSource, ...]) -> bool:
+        return bool(answer.text and sources and all(source.excerpt for source in sources))
+
     async def plan(self, trip: LeadView | Trip) -> tuple[str, ...]:
         return ("map", "traffic") if trip.status == "active" else ()
 
     async def security(self, trip: Trip, candidate: Candidate) -> Approval:
+        # await 与 async配对使用，暂停当前协程，等待一个可等待的对象完成后再继续
         return await self.review_security(SecurityReviewView.from_candidate(trip, candidate))
 
     async def review_security(self, view: SecurityReviewView) -> Approval:

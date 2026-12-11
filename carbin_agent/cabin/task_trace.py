@@ -53,10 +53,12 @@ def _step_label(step_id: str) -> tuple[str, str, str, int | None]:
         return "导航", "提交并获取回执", "navigation", None
     parts = step_id.split(":")
     role, tool = parts[0], parts[-1]
-    if len(parts) == 4 and parts[:2] == ["security", "authorize"] and parts[2].isdigit():
-        return "Security", f"授权{_TOOL_NAMES.get(tool, tool)}查询", "authorization", int(parts[2]) + 1
-    if len(parts) == 3 and role == "worker" and parts[1].isdigit():
-        return "Worker", f"{_TOOL_NAMES.get(tool, tool)}查询", tool, int(parts[1]) + 1
+    if len(parts) == 4 and role in {"security", "runtime"} and parts[1] == "authorize" and parts[2].isdigit():
+        actor = "Security" if role == "security" else "工作流"
+        return actor, f"授权{_TOOL_NAMES.get(tool, tool)}查询", "authorization", int(parts[2]) + 1
+    if len(parts) == 3 and role in {"worker", "runtime"} and parts[1].isdigit():
+        actor = "Worker" if role == "worker" else "工作流"
+        return actor, f"{_TOOL_NAMES.get(tool, tool)}查询", tool, int(parts[1]) + 1
     if len(parts) == 2 and role in {"security", "critic"} and parts[1].isdigit():
         label = "提交前检查" if role == "security" else "评估候选路线"
         return role.title(), label, role, int(parts[1]) + 1
@@ -92,11 +94,13 @@ def _completed_result(kind: str, output: dict) -> tuple[str, str]:
 
 def _step_node(
     event: dict, start: dict | None, record: StepRecord | None, *, running: bool = False,
-    previous_result: bool = False,
+    previous_result: bool = False, navigation_actor: str | None = None,
 ) -> dict:
     detail = event["detail"]
     step_id, attempt = detail["step_id"], detail["attempt"]
     role, label, kind, round_number = _step_label(step_id)
+    if kind == "navigation" and navigation_actor is not None:
+        role = navigation_actor
     node_id = f"step:{step_id}:{attempt}"
     recovered = (
         kind == "navigation" and event["kind"] == "step_completed"
@@ -147,7 +151,7 @@ def _registered_nodes(event: dict) -> list[dict]:
         nodes.append(_node(event, f"intent:{event['seq']}", "Lead", "解析意图", "completed", message, output=intent))
     nodes.append(_node(
         event, f"registered:{event['seq']}", "工作流", "登记任务", "completed", f"行程版本 v{detail['revision']}",
-        output=_fields(detail, ("kind", "revision")),
+        output=_fields(detail, ("kind", "revision", "experiment")),
     ))
     return nodes
 
@@ -158,10 +162,12 @@ def build_task_nodes(
     """Combine event history and attempt outputs from the same read snapshot."""
     attempts = store.get_step_attempts(run.task_id)
     starts: dict[tuple[str, int], dict] = {}
+    navigation_actors: dict[tuple[str, int], str] = {}
     finished: set[tuple[str, int]] = set()
     latest_attempt: dict[str, int] = {}
     nodes: list[tuple[int, dict]] = []
     latest_stage_seq = 0
+    navigation_actor = None
     for event in events:
         seq, kind, detail = event["seq"], event["kind"], event["detail"]
         if kind == "run_created":
@@ -169,13 +175,20 @@ def build_task_nodes(
         elif kind == "step_started":
             step_id, attempt = detail["step_id"], detail["attempt"]
             starts[(step_id, attempt)] = event
+            if step_id == "navigation" and navigation_actor:
+                navigation_actors[(step_id, attempt)] = navigation_actor
             latest_attempt[step_id] = attempt
         elif kind in {"step_failed", "step_completed"}:
             key = detail["step_id"], detail["attempt"]
-            nodes.append((seq, _step_node(event, starts.get(key), attempts.get(key), previous_result=key in finished)))
+            nodes.append((seq, _step_node(
+                event, starts.get(key), attempts.get(key), previous_result=key in finished,
+                navigation_actor=navigation_actors.get(key),
+            )))
             finished.add(key)
         elif kind == "stage_checkpoint":
             latest_stage_seq = seq
+            if event["node"] == "submitting":
+                navigation_actor = {"worker": "Worker", "runtime": "工作流"}.get(detail.get("executor"))
             if event["node"] == "executing" and detail.get("round", 0) > 0:
                 nodes.append((seq, _node(
                     event, f"rework:{seq}", "工作流", "派发局部返工", "rework",
@@ -202,7 +215,9 @@ def build_task_nodes(
             active and run.status == "running" and latest_attempt[step_id] == attempt
             and event["seq"] > latest_stage_seq
         )
-        nodes.append((event["seq"], _step_node(event, None, attempts.get(key), running=running)))
+        nodes.append((event["seq"], _step_node(
+            event, None, attempts.get(key), running=running, navigation_actor=navigation_actors.get(key),
+        )))
 
     result = [node for _, node in sorted(nodes, key=lambda pair: pair[0])]
     if summary is not None and events:

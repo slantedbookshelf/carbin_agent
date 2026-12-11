@@ -46,6 +46,7 @@ class Command:
     vehicle_field: str | None = None
     song: SongRequest | None = None
     clarification: Literal["climate_temperature"] | None = None
+    knowledge_follow_up: bool = False
 
 
 @dataclass(frozen=True)

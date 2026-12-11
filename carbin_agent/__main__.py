@@ -8,16 +8,20 @@ import os
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from .adapters.sqlite_store import SqliteStore
 from .adapters.memory_store import MemoryStore
-from .agents.roles import FakeModel, ModelPort
+from .agents.experiment import ExperimentConfig
+from .agents.roles import FakeModel, LeadAgent, ModelPort
 from .agents.tools import MapProvider
 from .bootstrap import build, build_memory
+from .cabin.conversation import ConversationTurn
+from .cabin.knowledge import KnowledgeSearch
 from .cabin.demo_replay import replay_home_trip, run_demo
 from .cabin.navigation_summary import describe_run
 from .cabin.workflow import CabinCommands, TripWorkflow
-from .config import load_amap_provider, load_api_model, load_local_config, navigation_origin
+from .config import load_amap_provider, load_api_model, load_knowledge_search, load_local_config, navigation_origin
 from .skills.critic import NAVIGATION, baseline
 from .skills.evolution import SkillStore
 
@@ -43,6 +47,7 @@ HELP = """座舱模拟指令
 async def interactive(store: SqliteStore, commands: CabinCommands, workflow: TripWorkflow) -> None:
     tasks: dict[str, asyncio.Task[None]] = {}
     last_task_id: str | None = None
+    conversation_id = uuid4().hex
 
     async def execute(task_id: str) -> None:
         try:
@@ -77,7 +82,7 @@ async def interactive(store: SqliteStore, commands: CabinCommands, workflow: Tri
                     print(f"{event['seq']:>2} {event['node']} {event['kind']} {event['detail']}")
             elif text:
                 try:
-                    submission = await commands.submit(text)
+                    submission = await commands.submit(text, turn=ConversationTurn(store, conversation_id, text))
                     print(submission.message)
                     if submission.task_id is not None:
                         schedule(submission.task_id)
@@ -90,8 +95,7 @@ async def interactive(store: SqliteStore, commands: CabinCommands, workflow: Tri
 
 
 async def run_cli(args: argparse.Namespace) -> int:
-    if getattr(args, "memory", False):
-        return await run_memory(args)
+    memory_mode = getattr(args, "memory", False) or getattr(args, "web", False)
     if args.demo:
         if args.db is None:
             with TemporaryDirectory(prefix="carbin-demo-") as directory:
@@ -112,8 +116,20 @@ async def run_cli(args: argparse.Namespace) -> int:
                     port=args.port, demo_mode=True,
                 )
             else:
-                with closing(SqliteStore(database)) as store:
-                    commands, workflow = build(store)
+                experiment = load_local_config().experiment or ExperimentConfig()
+                replay_skills = Path(directory) / "skills.sqlite3"
+                if source := getattr(args, "skill_db", None):
+                    uri = source.resolve(strict=True).as_uri() + "?mode=ro"
+                    with closing(sqlite3.connect(uri, uri=True)) as original, closing(sqlite3.connect(replay_skills)) as copy:
+                        original.backup(copy)
+                model = FakeModel()
+                with closing(SqliteStore(database)) as store, closing(SkillStore(replay_skills)) as skills:
+                    skills.seed(NAVIGATION, baseline(NAVIGATION))
+                    commands, workflow = build(store, model, skills=skills, experiment=experiment)
+                    snapshot = commands.navigation_experiment()
+                    print("实验组 " + json.dumps(snapshot["settings"], ensure_ascii=False))
+                    if pin := snapshot["critic_skill"]:
+                        print(f"Skill {pin['artifact']['content_sha256']} · {pin['evaluator']}")
                     print("下班回家 · 首轮")
                     await replay_home_trip(store, commands, workflow)
                     store.reset_simulation()
@@ -131,18 +147,24 @@ async def run_cli(args: argparse.Namespace) -> int:
         model, model_timeout, run_timeout = FakeModel(), 5.0, 30.0
 
     if args.check_model:
-        result = await asyncio.wait_for(
-            model.interpret("查询当前行程状态", None), timeout=model_timeout
+        batch, _ = await asyncio.wait_for(
+            LeadAgent(model).understand("查询当前行程状态", None), timeout=model_timeout,
         )
-        if result.kind != "status":
+        if len(batch.intents) != 1 or batch.intents[0].action != "navigation.get_status" or (
+            batch.intents[0].actionability != "ready"
+        ):
             raise RuntimeError("模型 API 已响应，返回的指令类型与状态查询不符")
         print("模型 API 连接成功，已验证结构化指令响应")
         return 0
 
-    database = args.db or config.db
+    database = args.db or (Path(".carbin.memory.sqlite3") if memory_mode else config.db)
     map_provider = load_amap_provider(config)
+    knowledge = load_knowledge_search(config) if backend == "api" else None
     default_origin = navigation_origin(config)
+    experiment = config.experiment or (ExperimentConfig() if memory_mode else None)
     skill_path = getattr(args, "skill_db", None)
+    if skill_path is None and experiment is not None and experiment.critic:
+        skill_path = Path(".carbin.skills.sqlite3")
     if skill_path is not None and (skill_path.resolve() == database.resolve() or (
         skill_path.exists() and database.exists() and skill_path.samefile(database)
     )):
@@ -150,30 +172,23 @@ async def run_cli(args: argparse.Namespace) -> int:
     with closing(SkillStore(skill_path)) if skill_path is not None else nullcontext() as skills:
         if skills is not None:
             skills.seed(NAVIGATION, baseline(NAVIGATION))
-            skills.active_for(NAVIGATION, model.skill_evaluator)
-        return await _run_cabin(args, database, model, backend, model_timeout, run_timeout, map_provider,
-                                default_origin, skills)
+            if experiment is None:
+                skills.active_for(NAVIGATION, model.skill_evaluator)
+        run = run_memory if memory_mode else _run_cabin
+        return await run(args, database, model, backend, model_timeout, run_timeout, map_provider,
+                         default_origin, skills, experiment, knowledge)
 
 
 async def _run_cabin(
     args: argparse.Namespace, database: Path, model: ModelPort, backend: str,
     model_timeout: float, run_timeout: float, map_provider: MapProvider | None,
-    default_origin: str, skills: SkillStore | None,
+    default_origin: str, skills: SkillStore | None, experiment: ExperimentConfig | None = None,
+    knowledge: KnowledgeSearch | None = None,
 ) -> int:
-    if getattr(args, "web", False):
-        from .web.server import run_web
-
-        await run_web(
-            database, model,
-            backend=backend, model_timeout=model_timeout, run_timeout=run_timeout, port=args.port,
-            map_provider=map_provider, default_origin=default_origin, skills=skills,
-        )
-        return 0
-
     with closing(SqliteStore(database)) as store:
         commands, workflow = build(
             store, model, model_timeout=model_timeout, run_timeout=run_timeout,
-            map_provider=map_provider, default_origin=default_origin, skills=skills,
+            map_provider=map_provider, default_origin=default_origin, skills=skills, experiment=experiment, knowledge=knowledge,
         )
         if args.command:
             submission = await commands.submit(args.command)
@@ -197,20 +212,30 @@ async def _run_cabin(
     return 0
 
 
-async def run_memory(args: argparse.Namespace) -> int:
-    database = args.db or Path(".carbin.memory.sqlite3")
+async def run_memory(
+    args: argparse.Namespace, database: Path, model: ModelPort, backend: str,
+    model_timeout: float, run_timeout: float, map_provider: MapProvider | None,
+    default_origin: str, skills: SkillStore | None, experiment: ExperimentConfig | None = None,
+    knowledge: KnowledgeSearch | None = None,
+) -> int:
     if args.web:
         from .web.server import run_web
 
         key = os.environ.get("CARBIN_MEMORY_DRIVER_KEY") if args.memory_driver else None
         if args.memory_driver and (not key or not 12 <= len(key) <= 512):
             raise ValueError("Web 司机模式需要设置 12 到 512 字符的 CARBIN_MEMORY_DRIVER_KEY")
-        await run_web(database, FakeModel(), backend="fake", model_timeout=5, run_timeout=30, port=args.port,
-                      memory_mode=True, memory_driver=args.memory_driver, memory_key=key)
+        await run_web(
+            database, model, backend=backend, model_timeout=model_timeout, run_timeout=run_timeout, port=args.port,
+            map_provider=map_provider, default_origin=default_origin, skills=skills,
+            memory_mode=True, memory_driver=args.memory_driver, memory_key=key, experiment=experiment, knowledge=knowledge,
+        )
         return 0
 
     with closing(MemoryStore(database)) as store:
-        manager = build_memory(store)
+        manager = build_memory(
+            store, model, model_timeout=model_timeout, run_timeout=run_timeout,
+            map_provider=map_provider, default_origin=default_origin, skills=skills, experiment=experiment, knowledge=knowledge,
+        )
         session, _ = store.open_session(args.memory_driver)
         background: set[asyncio.Task] = set()
 
@@ -221,7 +246,7 @@ async def run_memory(args: argparse.Namespace) -> int:
 
         async def perform(text: str) -> None:
             for owner, task_id in store.expire_tasks():
-                run = store.stop_navigation(owner, task_id, expired=True)
+                run = store.stop_navigation(owner, task_id, expired=True, timeout_seconds=manager.commands.run_timeout)
                 if run:
                     schedule(owner, task_id, run.task_id)
             reply = await manager.submit(session, text)
@@ -270,10 +295,10 @@ async def run_memory(args: argparse.Namespace) -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description="智能座舱 Agent 模拟运行")
     parser.add_argument("--db", type=Path, help="SQLite 数据库路径")
-    parser.add_argument("--skill-db", type=Path, help="为当前座舱启用独立的 Critic Skill 数据库")
+    parser.add_argument("--skill-db", type=Path, help="指定独立的 Critic Skill 数据库")
     parser.add_argument("--backend", choices=("fake", "api"), help="覆盖本地配置中的模型后端")
     parser.add_argument("--port", type=int, default=8765, help="本地 Web 端口，默认 8765")
-    parser.add_argument("--memory", action="store_true", help="启用离线工作记忆与分段导航预览")
+    parser.add_argument("--memory", action="store_true", help="进入记忆 CLI；Web 默认支持记忆")
     parser.add_argument("--memory-driver", help="本地模拟司机档案名称，用于跨会话恢复")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--demo", action="store_true", help="回放改线和导航恢复场景")
@@ -284,21 +309,20 @@ def main() -> int:
     modes.add_argument("--web-demo", action="store_true", help="用独立临时数据库启动可重置的座舱演示")
     modes.add_argument("--replay", action="store_true", help="验证组合行程及重置后的重复回放")
     args = parser.parse_args()
-    if args.memory_driver is not None and (not args.memory or not 1 <= len(args.memory_driver.strip()) <= 64):
-        parser.error("--memory-driver 需要 --memory 和 1 到 64 字符的司机名称")
+    if args.memory_driver is not None and (not (args.web or args.memory) or not 1 <= len(args.memory_driver.strip()) <= 64):
+        parser.error("--memory-driver 需要 --web 或 --memory，以及 1 到 64 字符的司机名称")
     if args.memory_driver:
         args.memory_driver = args.memory_driver.strip()
-    if args.memory and (args.backend == "api" or args.skill_db is not None or args.demo or args.web_demo
-                        or args.replay or args.check_model):
-        parser.error("--memory 使用离线模拟器，可与 --web、--command 或 --resume 一起使用")
+    if args.memory and (args.demo or args.web_demo or args.replay or args.check_model):
+        parser.error("--memory 可与 --web、--command 或 --resume 一起使用")
     if args.demo and args.backend == "api":
         parser.error("--demo 使用离线模型，请用 --backend api 启动交互或单次命令")
     if args.check_model and args.backend == "fake":
         parser.error("--check-model 使用 API 后端")
     if (args.web_demo or args.replay) and (args.backend == "api" or args.db is not None):
         parser.error("--web-demo 和 --replay 使用离线模型与独立临时数据库")
-    if args.skill_db is not None and (args.demo or args.web_demo or args.replay or args.check_model):
-        parser.error("--skill-db 适用于普通 Web、CLI 和行程恢复")
+    if args.skill_db is not None and (args.demo or args.web_demo or args.check_model):
+        parser.error("--skill-db 适用于普通 Web、CLI、行程恢复及 --replay")
     try:
         return asyncio.run(run_cli(args))
     except (ValueError, RuntimeError, OSError, sqlite3.Error) as error:

@@ -236,6 +236,10 @@ section { scroll-margin-top: 24px; }
 .message[data-role="user"] .message-text { background: var(--accent-wash); border-color: var(--accent-border); }
 .message[data-role="error"] .message-text { border-color: var(--error-border); background: var(--error-wash); color: var(--error-text); }
 .message-link { display: inline-block; margin: 5px 2px 0; color: var(--accent); font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
+.message-sources { margin: 7px 2px 0; color: var(--quiet); font-size: 12px; overflow-wrap: anywhere; }
+.message-sources summary { cursor: pointer; color: var(--accent); }
+.message-sources ul { margin: 6px 0 0; padding-inline-start: 18px; }
+.message-sources p { margin: 3px 0 8px; line-height: 1.6; }
 .assistant-actions { padding: 12px 16px 12px; min-width: 0; align-self: end; }
 .quick-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .quick-command { min-height: 31px; display: inline-flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 6px; border: 1px solid var(--control-border); background: var(--control); color: var(--text); font-size: 11px; line-height: 1.4; white-space: nowrap; }

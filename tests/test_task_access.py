@@ -2,10 +2,13 @@ import asyncio
 from dataclasses import replace
 import time
 import unittest
+from unittest.mock import patch
 
 from carbin_agent.adapters.sqlite_store import SqliteStore
-from carbin_agent.agents.task_access import TaskAuthorization, WorkerAuthorizationRequest, WorkerTask
-from carbin_agent.agents.tools import SimulatedNavigation, ToolGateway
+from carbin_agent.agents.roles import FakeModel
+from carbin_agent.agents.task_access import TaskAuthorization, ToolTask, WorkerAuthorizationRequest, WorkerTask
+from carbin_agent.agents.tools import SimulatedNavigation, ToolGateway, authorize_cabin_tool
+from carbin_agent.bootstrap import build
 from carbin_agent.cabin.domain import Trip
 
 
@@ -114,3 +117,31 @@ class TaskAccessTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(TaskAuthorization.from_dict(self.authorization.to_dict()), self.authorization)
         with self.assertRaises(ValueError):
             TaskAuthorization.from_dict({**self.authorization.to_dict(), "allowed": "yes"})
+
+    async def test_cabin_tools_reject_direct_roles_and_scope_a_grant_to_one_call(self):
+        with self.assertRaises(PermissionError):
+            await self.gateway.read("lead", "weather", {"region": "公司"})
+        with self.assertRaises(PermissionError):
+            await self.gateway.read_cabin_state("weather", {"region": "公司"})
+        with self.assertRaises(PermissionError):
+            await self.gateway.write_vehicle("runtime", "vehicle_set_climate", {"temperature_c": 23}, "command")
+        task = ToolTask.create("turn-1", "step-1", "weather", {"region": "公司"}, writes=False)
+        with self.gateway.cabin_access(task, authorize_cabin_tool(task), time.monotonic() + 2,
+                                       self.recording_reader) as invoke:
+            with self.assertRaises(PermissionError):
+                await invoke(replace(task, scope="other-turn"))
+            self.assertEqual(await invoke(task), {"region": "公司"})
+            with self.assertRaises(PermissionError):
+                await invoke(task)
+        self.assertEqual(self.calls, [{"region": "公司"}])
+
+    async def test_security_denial_prevents_the_vehicle_write(self):
+        commands, _ = build(self.store, FakeModel())
+        authorize = commands.execution.security.authorize_tool
+        def deny_write(task):
+            return TaskAuthorization(task.digest, False, "拒绝写入") if task.writes else authorize(task)
+
+        with patch.object(commands.execution.security, "authorize_tool", side_effect=deny_write):
+            with self.assertRaisesRegex(PermissionError, "拒绝写入"):
+                await commands.submit("空调调到24度")
+        self.assertEqual(self.store.recent_vehicle_actions(), [])

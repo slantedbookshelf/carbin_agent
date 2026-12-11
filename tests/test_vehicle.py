@@ -55,8 +55,8 @@ class VehicleSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_summary_lists_confirmed_and_remaining_settings(self):
         write_vehicle = self.commands.tools.write_vehicle
 
-        async def lose_window_receipt(role, tool, arguments, operation_id):
-            receipt = await write_vehicle(role, tool, arguments, operation_id)
+        async def lose_window_receipt(role, tool, arguments, operation_id, **kwargs):
+            receipt = await write_vehicle(role, tool, arguments, operation_id, **kwargs)
             if tool == "vehicle_set_window":
                 raise TimeoutError("车窗回执超时")
             return receipt
@@ -77,8 +77,8 @@ class VehicleSummaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_first_lost_receipt_is_pending_even_if_setting_was_applied(self):
         write_vehicle = self.commands.tools.write_vehicle
 
-        async def lose_receipt(*args):
-            await write_vehicle(*args)
+        async def lose_receipt(*args, **kwargs):
+            await write_vehicle(*args, **kwargs)
             raise ConnectionError("连接已断开")
 
         with patch.object(self.commands.tools, "write_vehicle", side_effect=lose_receipt):

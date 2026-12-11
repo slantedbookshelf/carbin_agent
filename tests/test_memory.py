@@ -1,9 +1,11 @@
 import asyncio
-from contextlib import closing
+from contextlib import asynccontextmanager, closing, redirect_stdout, suppress
 import http.client
+from io import StringIO
 import json
 from pathlib import Path
 import tempfile
+from time import time
 import unittest
 from unittest.mock import patch
 
@@ -11,8 +13,9 @@ from carbin_agent.adapters.memory_store import MemoryStore, VEHICLE_FOCUS_TTL_SE
 from carbin_agent.adapters.sqlite_store import SqliteStore, StoreConflict
 from carbin_agent.agents.roles import FakeModel
 from carbin_agent.bootstrap import build_memory
+from carbin_agent.cabin.media import MediaCommands
 from carbin_agent.cabin.vehicle import VehicleControls
-from carbin_agent.web.server import _CabinApplication, _CabinServer
+from carbin_agent.web.server import _CabinApplication, _CabinServer, run_web
 
 
 class WorkingMemoryTests(unittest.IsolatedAsyncioTestCase):
@@ -26,6 +29,21 @@ class WorkingMemoryTests(unittest.IsolatedAsyncioTestCase):
 
     async def send(self, text, **kwargs):
         return await self.manager.submit(self.driver, text, **kwargs)
+
+    async def test_compound_media_choice_resumes_only_media(self):
+        response = await self.send("空调调到24度，并且播放孙燕姿的《遇见》", request_id="compound")
+        self.assertEqual([item["status"] for item in response["worker_results"]], ["completed", "waiting_user"])
+        self.assertEqual(self.store.get_vehicle_state()["climate"]["temperature_c"], 24)
+        self.assertIn("song_version", self.store.frames(self.driver))
+        self.assertTrue((await self.send("空调调到24度，并且播放孙燕姿的《遇见》", request_id="compound"))["replayed"])
+        self.assertIn("正在播放", (await self.send("第二个"))["message"])
+        self.assertEqual(len(self.store.recent_vehicle_actions()), 1)
+
+    async def test_compound_missing_song_resumes_without_repeating_vehicle_write(self):
+        response = await self.send("播放孙燕姿的歌，同时空调调到24度")
+        self.assertEqual([item["status"] for item in response["worker_results"]], ["waiting_user", "completed"])
+        self.assertIn("几个版本", (await self.send("遇见"))["message"])
+        self.assertEqual(len(self.store.recent_vehicle_actions()), 1)
 
     async def test_navigation_continues_after_restart_and_music_does_not_replace_focus(self):
         first = await self.send("先去超市，再回家", request_id="start")
@@ -118,6 +136,83 @@ class WorkingMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("版本", (await self.send("遇见"))["message"])
         self.assertEqual(self.store.frames(self.driver), {})
 
+    async def test_comfort_feedback_temperature_answer_reuses_pending_climate(self):
+        guest, _ = self.store.open_session()
+        first = await self.manager.submit(guest, "有点热")
+        self.assertIn("空调", first["message"])
+        self.assertEqual(self.store.recent_vehicle_actions(), [])
+        self.assertIn("climate_temperature", self.store.frames(guest))
+        self.assertEqual(self.store.conversation_history(guest.session_id)[-1]["user"], "有点热")
+
+        self.assertIn("哪个设备", (await self.send("调到24度"))["message"])
+        with self.assertRaisesRegex(ValueError, "16–30"):
+            await self.manager.submit(guest, "调到32度")
+        self.assertIn("climate_temperature", self.store.frames(guest))
+
+        with patch.object(self.manager.commands.lead, "interpret", side_effect=AssertionError("重新识别了待答")):
+            reply = await self.manager.submit(guest, "调到24度", request_id="climate-answer")
+        self.assertEqual(reply["vehicle_result"]["state"]["climate"]["temperature_c"], 24)
+        self.assertTrue((await self.manager.submit(guest, "调到24度", request_id="climate-answer"))["replayed"])
+        self.assertEqual(len(self.store.recent_vehicle_actions()), 1)
+        self.assertNotIn("climate_temperature", self.store.frames(guest))
+        node, = [node for node in self.store.conversation_nodes(guest.session_id)
+                 if node["turn_id"] == reply["turn_id"] and node["label"] == "识别意图"]
+        self.assertEqual(node["output"]["intent"], "vehicle_control")
+        self.assertEqual(node["output"]["dialogue_act"], "answer")
+        adopted, = [entry for entry in self.store.memory_audit(guest)["entries"]
+                    if entry["turn_id"] == reply["turn_id"] and entry["title"] == "采用待回复事项"]
+        self.assertEqual(adopted["fields"]["来源话轮"], first["turn_id"])
+
+    async def test_comfort_feedback_does_not_bind_an_expired_or_cancelled_answer(self):
+        await self.send("太冷了")
+        await self.send("/cancel-dialogue")
+        self.assertIn("哪个设备", (await self.send("调到24度"))["message"])
+        await self.send("有点热")
+        self.now += 601
+        self.assertIn("哪个设备", (await self.send("调到24度"))["message"])
+        self.assertEqual(self.store.recent_vehicle_actions(), [])
+
+    async def test_semantic_pending_slot_updates_and_task_switching(self):
+        music = await self.send("想听歌")
+        self.assertEqual(music["intent_result"]["intents"][0]["speech_act"], "implicit_request")
+        artist = await self.send("播放周杰伦的歌")
+        self.assertIn("周杰伦", artist["message"])
+        music_frame = self.store.frames(self.driver)["song_title"]
+        self.assertEqual(music_frame, {"source_turn_id": music["turn_id"], "artist": "周杰伦"})
+        self.assertEqual(self.store.tasks(self.driver, domain="music"), [])
+
+        prompt = await self.send("帮我调空调")
+        self.assertIn("多少度", prompt["message"])
+        route = await self.send("导航去超市")
+        self.assertIsNotNone(route["task_id"])
+        reply = await self.send("24度")
+        self.assertEqual(reply["vehicle_result"]["state"]["climate"]["temperature_c"], 24)
+        self.assertEqual(reply["intent_result"]["intents"][0]["context_task_id"], prompt["turn_id"])
+        self.assertEqual(self.store.frames(self.driver), {"song_title": music_frame})
+
+        correction = await self.send("不对，调到26度")
+        self.assertEqual(correction["intent_result"]["intents"][0]["speech_act"], "correction")
+        self.assertEqual(correction["vehicle_result"]["state"]["climate"]["temperature_c"], 26)
+        vagueness = await self.send("再低一点")
+        self.assertIn("多少度", vagueness["message"])
+        self.assertEqual(len(self.store.recent_vehicle_actions()), 2)
+        relative = await self.send("两度")
+        self.assertEqual(relative["intent_result"]["intents"][0]["speech_act"], "answer")
+        self.assertEqual(relative["vehicle_result"]["state"]["climate"]["temperature_c"], 24)
+        self.assertEqual(self.store.frames(self.driver), {"song_title": music_frame})
+
+    async def test_negation_retires_only_the_matching_pending_request(self):
+        await self.send("有点热")
+        await self.send("想听歌")
+        rejected = await self.send("我不想听歌")
+        self.assertEqual(rejected["intent_result"]["intents"][0]["actionability"], "no_action")
+        self.assertEqual(set(self.store.frames(self.driver)), {"climate_temperature"})
+        await self.send("遇见")
+        self.assertEqual(self.store.tasks(self.driver, domain="music"), [])
+        await self.send("我不想开空调")
+        self.assertIn("哪个设备", (await self.send("调到24度"))["message"])
+        self.assertEqual(self.store.recent_vehicle_actions(), [])
+
     async def test_adjustment_inherits_confirmed_climate_focus_and_records_its_source(self):
         first = await self.send("空调调到22度")
         reply = await self.send("还是有点冷，调到23度吧", request_id="adjustment")
@@ -157,10 +252,10 @@ class WorkingMemoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_partial_vehicle_command_builds_focus_from_confirmed_actions_only(self):
         apply_action = self.store.apply_vehicle_action
 
-        def timeout_on_climate(operation_id, tool, arguments, updates):
+        def timeout_on_climate(operation_id, tool, arguments, updates, **kwargs):
             if tool == "vehicle_set_climate":
                 raise TimeoutError("温度设置尚未确认")
-            return apply_action(operation_id, tool, arguments, updates)
+            return apply_action(operation_id, tool, arguments, updates, **kwargs)
 
         with patch.object(self.store, "apply_vehicle_action", side_effect=timeout_on_climate):
             response = await self.send("副驾车窗开一半，空调调到22度")
@@ -251,6 +346,114 @@ class WorkingMemoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone((await app.state(token=driver["memory_token"]))["trip"])
         self.assertIsNone((await app.state(driver["conversation_id"]))["trip"])
 
+    async def test_web_memory_plans_each_leg_and_replacement_using_configured_map(self):
+        requests = []
+
+        class MapFixture:
+            timeout = 1
+
+            async def plan_route(self, origin, stops):
+                requests.append((origin, stops))
+                return {"source": "amap", "distance_m": 8200, "duration_s": 960,
+                        "polyline": [[116.37, 39.86], [116.39, 39.92]]}
+
+        app = _CabinApplication(
+            self.store, FakeModel(), backend="fake", model_timeout=5, run_timeout=60,
+            map_provider=MapFixture(), default_origin="北京南站",
+        )
+        self.addAsyncCleanup(app.close)
+        guest = await app.state()
+        token = guest["memory_token"]
+        self.assertEqual(guest["navigation_provider"], "amap")
+
+        first = await app.submit("先去天安门，再去什刹海", token=token)
+        self.assertGreater(self.store.get_run(first["task_id"]).deadline_at - time(), 60)
+        await asyncio.gather(*app._runs.values())
+        first_state = await app.state(token=token)
+        self.assertEqual(first_state["navigation_route"]["source"], "amap")
+        self.assertEqual(first_state["navigation_route"]["distance_m"], 8200)
+        self.assertTrue(any((node.get("output") or {}).get("source") == "amap" for node in first_state["task_nodes"]))
+
+        await app.submit("/replace 天安门 北京西站", token=token)
+        await asyncio.gather(*app._runs.values())
+        await app.submit("/arrive 北京西站", token=token)
+        resumed = await app.submit("/continue", token=token)
+        await asyncio.gather(*app._runs.values())
+        state = await app.state(token=token)
+        self.assertEqual(state["run"]["status"], "completed")
+        self.assertEqual(state["navigation_route"]["source"], "amap")
+        self.assertEqual(resumed["memory_task_id"], first["memory_task_id"])
+        self.assertEqual(requests, [
+            ("北京南站", ["天安门"]),
+            ("北京南站", ["北京西站"]),
+            ("北京西站", ["什刹海"]),
+        ])
+
+    async def test_started_memory_web_connects_to_netease_when_the_user_requests_a_song(self):
+        calls = []
+        ready = asyncio.get_running_loop().create_future()
+        db = self.path.with_name("web-music.sqlite3")
+
+        @asynccontextmanager
+        async def connect(database, *, memory_mode):
+            self.assertEqual((database, memory_mode), (db, True))
+
+            async def call(tool, arguments):
+                calls.append((tool, arguments))
+                if tool == "media_get_state":
+                    return {"status": "playing", "title": "七里香", "artist": "周杰伦"}
+                if "reference" in arguments:
+                    return {"status": "submitted"}
+                return {
+                    "status": "found", "candidates": [
+                        {"id": "101", "title": "七里香", "album": "候选 A", "artists": ["周杰伦"]},
+                        {"id": "102", "title": "七里香", "album": "候选 B", "artists": ["周杰伦"]},
+                    ],
+                }
+
+            yield call
+
+        def capture_server(*args, **kwargs):
+            server = _CabinServer(*args, **kwargs)
+            ready.set_result(server.application)
+            return server
+
+        with patch("carbin_agent.web.server._CabinServer", side_effect=capture_server), patch(
+            "carbin_agent.web.server.connect_media", side_effect=connect,
+        ) as connector, redirect_stdout(StringIO()):
+            web = asyncio.create_task(run_web(
+                db, FakeModel(), backend="fake", model_timeout=5, run_timeout=30, port=0, memory_mode=True,
+            ))
+            try:
+                app = await asyncio.wait_for(ready, timeout=5)
+                token = (await app.state())["memory_token"]
+                connector.assert_not_called()
+                reply = await app.submit("播放周杰伦的《七里香》", token=token)
+                self.assertIn("候选 B", reply["message"])
+                played = await app.submit("第二个", token=token)
+                self.assertIn("网易云正在播放", played["message"])
+                self.assertEqual(app.memory.store.tasks(app.memory.session(token), domain="music")[0]["status"], "COMPLETED")
+            finally:
+                web.cancel()
+                with suppress(asyncio.CancelledError):
+                    await web
+
+        self.assertEqual(calls, [
+            ("media_search_song", {"title": "七里香", "artist": "周杰伦"}),
+            ("media_play_song", {"reference": "102"}),
+            ("media_get_state", {}),
+        ])
+
+    async def test_simulated_candidates_do_not_dispatch_a_real_song_id_after_switching_catalogs(self):
+        await self.send("播放孙燕姿的《遇见》")
+        self.assertIn("song_version", self.store.frames(self.driver))
+        with patch("carbin_agent.web.server.connect_media") as connect:
+            real_media = MediaCommands(connect, self.store, catalog="netease")
+            manager = build_memory(self.store, media=real_media)
+            reply = await manager.submit(self.driver, "第二个")
+        self.assertIn("候选已失效", reply["message"])
+        connect.assert_not_called()
+
     async def test_http_session_and_command_round_trip(self):
         app = _CabinApplication(self.store, FakeModel(), backend="fake", model_timeout=5, run_timeout=30,
                                 memory_driver="driver-a", memory_key="local-demo-key")
@@ -295,6 +498,12 @@ class WorkingMemoryTests(unittest.IsolatedAsyncioTestCase):
         status, replay = await asyncio.to_thread(request, "/api/commands", arrive, guest["memory_token"])
         self.assertEqual(status, 200)
         self.assertTrue(replay["replayed"])
+
+        for text, request_id in (("有点热", "1" * 32), ("调到24度", "2" * 32)):
+            status, comfort = await asyncio.to_thread(request, "/api/commands", {"text": text, "request_id": request_id},
+                                                     guest["memory_token"])
+            self.assertEqual(status, 200, comfort)
+        self.assertEqual(comfort["vehicle_result"]["state"]["climate"]["temperature_c"], 24)
 
         for text, request_id in (("空调调到22度", "c" * 32), ("还是有点冷，调到23度吧", "d" * 32)):
             status, adjustment = await asyncio.to_thread(request, "/api/commands", {"text": text, "request_id": request_id},

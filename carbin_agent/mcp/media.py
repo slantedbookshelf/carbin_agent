@@ -120,11 +120,7 @@ def _search_songs(title: str, artist: str, album: str) -> list[dict[str, Any]]:
     return list(matches.values())
 
 
-async def _play_song(reference: str | None, title: str | None, artist: str | None, album: str | None) -> dict[str, Any]:
-    if reference is not None:
-        if any(value is not None for value in (title, artist, album)):
-            return {"status": "invalid_request", "message": "请只传分享链接或 ID，或按歌名和歌手查找"}
-        return _submit_playback("song", reference)
+async def _find_songs(title: str | None, artist: str | None, album: str | None) -> dict[str, Any]:
     if title is None or not title.strip():
         return {"status": "invalid_request", "message": "请提供歌名、完整分享链接或数字 ID"}
 
@@ -134,6 +130,18 @@ async def _play_song(reference: str | None, title: str | None, artist: str | Non
         return {"status": "search_unavailable", "message": "当前无法搜索网易云曲库，请稍后重试"}
     if not matches:
         return {"status": "song_not_found", "message": "未找到匹配的歌曲，请核对歌名、歌手或专辑"}
+    return {"status": "found", "candidates": matches}
+
+
+async def _play_song(reference: str | None, title: str | None, artist: str | None, album: str | None) -> dict[str, Any]:
+    if reference is not None:
+        if any(value is not None for value in (title, artist, album)):
+            return {"status": "invalid_request", "message": "请只传分享链接或 ID，或按歌名和歌手查找"}
+        return _submit_playback("song", reference)
+    found = await _find_songs(title, artist, album)
+    if found["status"] != "found":
+        return found
+    matches = found["candidates"]
     if len(matches) > 1:
         return {"status": "ambiguous", "message": "找到多个版本，请用歌手或专辑区分，再用候选 ID 播放",
                 "candidates": matches}
@@ -175,6 +183,12 @@ def _build_server(player: NetEaseMusic, store: SqliteStore | None = None):
     async def media_get_state() -> dict[str, Any]:
         """读取网易云播放栏的歌名、歌手和播放状态。"""
         return await run(player.state)
+
+    @server.tool(annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True))
+    @record_call
+    async def media_search_song(title: SongText, artist: SongText | None = None, album: SongText | None = None) -> dict:
+        """查询匹配的歌曲和版本，返回供审核的候选曲目。"""
+        return await _find_songs(title, artist, album)
 
     @server.tool(annotations=play_annotations)
     @record_call
@@ -223,6 +237,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="运行本机网易云音乐 MCP 服务（stdio）")
     parser.add_argument("--exe", type=Path, help="限定状态查询与播放栏控制连接的 cloudmusic.exe 路径")
     parser.add_argument("--db", type=Path, help="座舱运行轨迹使用的 SQLite 数据库路径")
+    parser.add_argument("--memory", action="store_true", help="将运行轨迹写入记忆模式的座舱数据库")
     args = parser.parse_args()
     if sys.platform != "win32":
         parser.exit(1, "网易云音乐 MCP 需要 Windows。\n")
@@ -234,7 +249,8 @@ def main() -> int:
         with ExitStack() as resources:
             store = None
             try:
-                store = resources.enter_context(closing(SqliteStore(args.db or load_local_config().db)))
+                database = args.db or (Path(".carbin.memory.sqlite3") if args.memory else load_local_config().db)
+                store = resources.enter_context(closing(SqliteStore(database, memory_mode=args.memory)))
             except (OSError, ValueError, sqlite3.Error):
                 _LOG.warning("无法打开座舱数据库，音乐调用记录暂不可用")
             _build_server(NetEaseMusic(args.exe), store).run(transport="stdio")

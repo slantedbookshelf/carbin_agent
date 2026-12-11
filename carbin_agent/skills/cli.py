@@ -178,7 +178,7 @@ async def _run(args: argparse.Namespace) -> int:
         elif args.action == "feedback":
             if not args.run_db.is_file() or args.run_db.samefile(args.db):
                 raise ValueError("请选择已有的独立行程数据库")
-            with closing(SqliteStore(args.run_db)) as trips:
+            with closing(SqliteStore(args.run_db, memory_mode=True)) as trips:
                 result = {"feedback_id": record_navigation_feedback(
                     store, trips, args.task_id, args.round, args.kind, args.evidence,
                 )}

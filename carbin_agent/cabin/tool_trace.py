@@ -17,6 +17,28 @@ _LOG = logging.getLogger(__name__)
 _RESULT_LIMIT = 12_000
 
 
+def conversation_tool_calls(nodes: list[dict]) -> list[dict]:
+    """Expose returned tools from an already scoped conversation."""
+    calls = []
+    for node in nodes:
+        tool = node.get("tool")
+        if not tool or node["status"] not in {"completed", "failed"}:
+            continue
+        calls.append({
+            "id": f"turn-tool:{node['id']}",
+            "source": tool["source"],
+            "service": tool.get("service"),
+            "tool": tool["name"],
+            "actor": node.get("role"),
+            "status": node["status"],
+            "at": node["at"],
+            "duration_ms": node.get("duration_ms"),
+            "error": node.get("error"),
+            "result": node.get("output"),
+        })
+    return calls
+
+
 @contextmanager
 def trace_tool_call(
     store: ToolCallStore | None, source: str, service: str, tool: str,

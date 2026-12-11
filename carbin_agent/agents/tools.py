@@ -5,23 +5,49 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import math
 import time
 from typing import Any, Protocol
 
 from ..cabin.domain import Approval, Candidate, Trip
-from ..cabin.vehicle import VehicleControls
-from .task_access import TaskAuthorization, WorkerTask
+from ..cabin.vehicle import VehicleControls, validate_vehicle_action
+from .task_access import TaskAuthorization, ToolTask, WorkerTask
 
 ToolReader = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 WorkerReader = Callable[[WorkerTask], Awaitable[dict[str, Any]]]
 
 _DEFAULT_READ_PERMISSIONS = {
-    "lead": ("weather", "vehicle_get_state"),
     "worker": ("map", "traffic"),
 }
-_REVIEW_ROLES = {"security", "critic"}
+_CABIN_READ_TOOLS = frozenset({
+    "weather", "vehicle_get_state", "bocha_web_search", "media_search_song", "media_get_state",
+    "navigation_get_status", "navigation_get_distance", "navigation_get_receipt",
+})
+_CABIN_WRITE_TOOLS = frozenset({"vehicle_set_climate", "vehicle_set_window", "media_play_song", "navigation_submit"})
+_REVIEW_ROLES = frozenset({"security", "critic"})
+
+
+def authorize_cabin_tool(task: ToolTask) -> TaskAuthorization:
+    allowed = task.tool in (_CABIN_WRITE_TOOLS if task.writes else _CABIN_READ_TOOLS)
+    if allowed and task.writes:
+        payload = task.arguments
+        if task.tool.startswith("vehicle_"):
+            try:
+                validate_vehicle_action(task.tool, payload["arguments"])
+                allowed = type(payload["revision"]) is int and payload["revision"] >= 0 and bool(payload["operation_id"])
+            except (KeyError, TypeError, ValueError):
+                allowed = False
+        elif task.tool == "media_play_song":
+            reference = payload.get("reference")
+            allowed = (payload.keys() == {"reference"} and isinstance(reference, str)
+                       and reference.isascii() and reference.isdecimal())
+        else:
+            allowed = (payload.get("kind") in {"route", "cancel"} and bool(payload.get("operation_id"))
+                       and type(payload.get("revision")) is int and payload["revision"] > 0
+                       and isinstance(payload.get("candidate_digest"), str) and len(payload["candidate_digest"]) == 64)
+    return TaskAuthorization(task.digest, allowed, "" if allowed else "工具或调用类型不在授权范围内")
 
 
 class NavigationPort(Protocol):
@@ -41,6 +67,7 @@ class MapProvider(Protocol):
     async def plan_route(self, origin: str, stops: Sequence[str]) -> dict[str, Any]: ...
 
 
+# 工具安全网关
 class ToolGateway:
     def __init__(
         self,
@@ -55,6 +82,9 @@ class ToolGateway:
         self._vehicle = vehicle
         policy = _DEFAULT_READ_PERMISSIONS if permissions is None else permissions
         self._permissions = {role: frozenset(tools) for role, tools in policy.items()}
+        self._active_cabin_tool: ContextVar[tuple[ToolTask, Callable[[], bool]] | None] = ContextVar(
+            "active_cabin_tool", default=None,
+        )
 
     def has_reader(self, name: str) -> bool:
         return name in self._readers
@@ -62,17 +92,62 @@ class ToolGateway:
     async def read(
         self, role: str, tool: str, arguments: dict[str, Any]
     ) -> dict[str, Any]:
-        if role == "worker":
-            raise PermissionError("Worker 查询需要任务授权")
+        if role in {"lead", "worker", "security", "critic"}:
+            raise PermissionError(f"{role} cannot invoke {tool} without a scoped task")
         if tool not in self._permissions.get(role, ()):
             raise PermissionError(f"{role} cannot invoke {tool}")
         if tool == "vehicle_get_state" and self._vehicle is not None:
             if arguments != {}:
                 raise ValueError("车辆状态查询无需参数")
             return self._vehicle.get_state()
-        if tool not in self._readers:
+        if tool not in self._readers:  # 检查工具是否注册
             raise ValueError(f"unregistered tool: {tool}")
         return await self._read(tool, arguments)
+
+    @contextmanager
+    def cabin_access(
+        self, task: ToolTask, authorization: TaskAuthorization, deadline: float, reader: ToolReader,
+    ) -> Iterator[Callable[[ToolTask], Awaitable[dict]]]:
+        if (authorization.task_digest != task.digest or authorization.allowed is not True
+                or not authorize_cabin_tool(task).allowed):
+            raise PermissionError("工具任务缺少匹配的授权")
+        if not math.isfinite(deadline) or time.monotonic() >= deadline:
+            raise PermissionError("工具任务授权已过期")
+        active = True
+        used = False
+
+        async def invoke(request: ToolTask) -> dict:
+            nonlocal used
+            if not active or used or request != task or time.monotonic() >= deadline:
+                raise PermissionError("工具任务授权已过期、已使用或与请求不匹配")
+            used = True
+            token = self._active_cabin_tool.set((task, lambda: active and time.monotonic() < deadline))
+            try:
+                result = await reader(request.arguments)
+            finally:
+                self._active_cabin_tool.reset(token)
+            if not isinstance(result, dict):
+                raise TypeError(f"tool {task.tool} must return an object")
+            return result
+
+        try:
+            yield invoke
+        finally:
+            active = False
+
+    async def read_cabin_state(self, tool: str, arguments: dict) -> dict:
+        self._require_cabin_tool(tool, arguments)
+        if tool == "vehicle_get_state" and self._vehicle is not None and arguments == {}:
+            return self._vehicle.get_state()
+        return await self._read(tool, arguments)
+
+    def _require_cabin_tool(self, tool: str, arguments: dict) -> None:
+        scope = self._active_cabin_tool.get()
+        if scope is None:
+            raise PermissionError("调用业务工具需要本次任务授权")
+        task, valid = scope
+        if not valid() or task.tool != tool or task.arguments != arguments:
+            raise PermissionError("工具调用超出任务授权范围")
 
     async def _read(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
         result = await self._readers[tool](arguments)
@@ -127,6 +202,7 @@ class ToolGateway:
     ) -> dict[str, Any]:
         if role != "runtime":
             raise PermissionError(f"{role} cannot write vehicle state")
+        self._require_cabin_tool(tool, {"arguments": arguments, "operation_id": operation_id, "revision": expected_revision})
         if self._vehicle is None:
             raise ValueError("车辆控制工具未配置")
         return self._vehicle.execute(tool, arguments, operation_id, expected_revision=expected_revision)
@@ -139,6 +215,8 @@ class ToolGateway:
         approvals: tuple[Approval, ...],
         operation_id: str,
         kind: str,
+        *,
+        review_roles: frozenset[str] = _REVIEW_ROLES,
     ) -> dict[str, Any]:
         if role != "runtime":
             raise PermissionError(f"{role} cannot write navigation")
@@ -159,11 +237,19 @@ class ToolGateway:
         ):
             raise PermissionError("navigation candidate does not match the trip")
 
+        route = candidate.evidence.get("map")
+        if kind == "route" and (
+            not isinstance(route, dict)
+            or route.get("revision") != trip.revision
+            or route.get("stops") != list(expected_stops)
+        ):
+            raise PermissionError("导航候选缺少与行程版本匹配的地图证据")
+
         digest = candidate.digest
-        if len(approvals) != len(_REVIEW_ROLES) or {
+        if not review_roles <= _REVIEW_ROLES or len(approvals) != len(review_roles) or {
             item.role for item in approvals
-        } != _REVIEW_ROLES:
-            raise PermissionError("navigation requires Security and Critic approval")
+        } != review_roles:
+            raise PermissionError("navigation is missing required review approvals")
         if any(
             item.allowed is not True
             or item.trip_id != trip.trip_id
@@ -172,11 +258,15 @@ class ToolGateway:
             for item in approvals
         ):
             raise PermissionError("navigation approval does not match the candidate")
+        self._require_cabin_tool("navigation_submit", {
+            "operation_id": operation_id, "kind": kind, "candidate_digest": digest, "revision": trip.revision,
+        })
         return await self._navigation.apply_navigation(
             trip.trip_id, trip.revision, operation_id, kind, candidate.stops
         )
 
     async def lookup_navigation(self, operation_id: str) -> dict[str, Any] | None:
+        self._require_cabin_tool("navigation_get_receipt", {"operation_id": operation_id})
         return await self._navigation.lookup_navigation(operation_id)
 
 

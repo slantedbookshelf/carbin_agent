@@ -162,6 +162,14 @@ class SkillStore:
         active = self._db.execute("SELECT version_id FROM skill_active WHERE binding = ?", (binding.key,)).fetchone()
         return self.version(active["version_id"]) if active else None
 
+    def baseline_version(self, binding: SkillBinding) -> dict:
+        row = self._db.execute(
+            "SELECT version_id FROM skill_versions WHERE binding = ? AND parent_id IS NULL", (binding.key,),
+        ).fetchone()
+        if row is None:
+            raise ValueError("请先初始化该 Skill")
+        return self.version(row["version_id"])
+
     def active_for(self, binding: SkillBinding, evaluator: str) -> dict:
         active = self.active(binding)
         if active is None:

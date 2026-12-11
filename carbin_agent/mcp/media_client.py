@@ -7,7 +7,7 @@ import sys
 
 
 @asynccontextmanager
-async def connect_media(database: Path):
+async def connect_media(database: Path, *, memory_mode: bool = False):
     if sys.platform != "win32":
         raise ConnectionError("网易云音乐 MCP 需要 Windows 客户端")
     try:
@@ -18,9 +18,12 @@ async def connect_media(database: Path):
 
     project = Path(__file__).resolve().parents[2]
     media_python = project / ".venv-media" / "Scripts" / "python.exe"
+    arguments = ["-B", "-X", "utf8", "-m", "carbin_agent.mcp.media", "--db", str(database.resolve())]
+    if memory_mode:
+        arguments.append("--memory")
     server = StdioServerParameters(
         command=str(media_python) if media_python.is_file() else sys.executable,
-        args=["-B", "-X", "utf8", "-m", "carbin_agent.mcp.media", "--db", str(database.resolve())],
+        args=arguments,
         cwd=project,
     )
     try:

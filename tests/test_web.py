@@ -86,6 +86,12 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(status, 200)
                 self.assertIn(expected_type, content_type)
                 self.assertTrue(body)
+                if path == "/":
+                    self.assertIn(b'href="/favicon.png?v=1"', body)
+        status, content_type, body = await self.request("/favicon.png?v=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(content_type, "image/png")
+        self.assertTrue(body.startswith(b"\x89PNG\r\n\x1a\n"))
         for path in ("/carbin.local.toml", "/carbin_agent/config.py", "/%2e%2e/carbin.local.toml"):
             with self.subTest(path=path):
                 status, content_type, body = await self.request(path)
@@ -204,10 +210,11 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         weather = await self.api("/api/commands", {"text": "等会儿下雨吗？"})
         self.assertIn("天气", weather["message"])
         self.assertIsNone(weather["task_id"])
-        after = await self.api("/api/state")
+        after = await self.api(f"/api/state?conversation_id={weather['conversation_id']}")
         self.assertEqual(after["trip"], state["trip"])
         call, = after["tool_calls"]
-        self.assertEqual((call["source"], call["service"], call["tool"]), ("local", "Lead", "weather"))
+        self.assertEqual((call["source"], call["service"], call["tool"]), ("local", None, "weather"))
+        self.assertTrue(any(node["role"] == "Worker" for node in after["conversation_nodes"]))
         self.assertEqual(call["result"]["temperature_c"], 22)
 
     async def test_tool_returns_from_another_database_connection_keep_their_mcp_source(self):
@@ -246,15 +253,15 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
                     return {"status": "playing", "title": "七里香", "artist": "周杰伦"}
                 if "reference" in arguments:
                     return {"status": "submitted", "id": arguments["reference"]}
-                return {"status": "ambiguous", "candidates": [
-                    {"id": "10", "artists": ["周杰伦"], "album": "专辑 A"},
-                    {"id": "11", "artists": ["周杰伦"], "album": "专辑 B"},
+                return {"status": "found", "candidates": [
+                    {"id": "10", "title": "七里香", "artists": ["周杰伦"], "album": "专辑 A"},
+                    {"id": "11", "title": "七里香", "artists": ["周杰伦"], "album": "专辑 B"},
                 ]}
             yield call
 
         self.server.application.commands.media = MediaCommands(connect, self.store)
         reply = await self.api("/api/commands", {"text": "我想听周杰伦的《七里香》"})
-        self.assertEqual(calls, [("media_play_song", {"title": "七里香", "artist": "周杰伦"})])
+        self.assertEqual(calls, [("media_search_song", {"title": "七里香", "artist": "周杰伦"})])
         self.assertIn("2. 专辑 B", reply["message"])
         self.assertIsNone(reply["task_id"])
         conversation_id = reply["conversation_id"]
@@ -284,14 +291,42 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([(node["label"], node["status"]) for node in nodes],
                          [("识别意图", "completed"), ("生成闲聊回复", "completed")])
         self.assertEqual(nodes[0]["output"], {"intent": "chat"})
+        self.assertEqual(nodes[0]["intent_result"], followed["intent_result"])
+        self.assertEqual(followed["intent_result"]["intents"][0]["action"], "social.reply")
         self.assertNotIn(other["turn_id"], {node["turn_id"] for node in state["conversation_nodes"]})
         self.assertEqual(state["vehicle_actions"], [])
 
         clarify = await self.api("/api/commands", {**conversation, "text": "把空调调一下"})
         self.assertIn("多少度", clarify["message"])
+        self.assertEqual(clarify["intent_result"]["intents"][0]["missing_slots"], ["temperature_c"])
         await self.api("/api/commands", {**conversation, "text": "你好"})
         control = await self.api("/api/commands", {**conversation, "text": "22 度"})
         self.assertEqual(control["vehicle_result"]["state"]["climate"]["temperature_c"], 22)
+        self.assertEqual(control["intent_result"]["intents"][0]["dialogue_act"], "answer")
+
+    async def test_offline_compound_navigation_does_not_use_the_whole_request_as_a_stop(self):
+        reply = await self.api("/api/commands", {"text": "导航去超市，同时把空调调到22度，再播放孙燕姿的遇见。"})
+        self.assertIsNone(reply["task_id"])
+        self.assertEqual(reply["intent_result"]["intents"][0]["reason_code"], "multiple_requests")
+        self.assertIsNone(self.store.get_trip())
+        self.assertEqual(self.store.recent_vehicle_actions(), [])
+
+    async def test_ordinary_web_temperature_dialogue_is_scoped_and_supports_relative_answers(self):
+        first = await self.api("/api/commands", {"text": "好热"})
+        conversation = {"conversation_id": first["conversation_id"]}
+        self.assertEqual(first["intent_result"]["intents"][0]["speech_act"], "implicit_request")
+        self.assertEqual(self.store.recent_vehicle_actions(), [])
+        unrelated = await self.api("/api/commands", {"text": "调到24度"})
+        self.assertNotIn("vehicle_result", unrelated)
+
+        absolute = await self.api("/api/commands", {**conversation, "text": "调到24度"})
+        self.assertEqual(absolute["vehicle_result"]["state"]["climate"]["temperature_c"], 24)
+        question = await self.api("/api/commands", {**conversation, "text": "再低一点"})
+        self.assertEqual(question["intent_result"]["intents"][0]["actionability"], "need_clarification")
+        self.assertEqual(len(self.store.recent_vehicle_actions()), 1)
+        answer = await self.api("/api/commands", {**conversation, "text": "两度"})
+        self.assertEqual(answer["vehicle_result"]["state"]["climate"]["temperature_c"], 22)
+        self.assertEqual(answer["intent_result"]["intents"][0]["context_task_id"], question["turn_id"])
 
     async def test_chat_failure_is_visible_while_running_and_after_timeout(self):
         app = self.server.application
@@ -389,10 +424,10 @@ class WebTests(unittest.IsolatedAsyncioTestCase):
     async def test_compound_vehicle_command_reports_partial_receipts(self):
         apply_action = self.store.apply_vehicle_action
 
-        def apply_with_window_timeout(operation_id, tool, arguments, updates):
+        def apply_with_window_timeout(operation_id, tool, arguments, updates, **kwargs):
             if tool == "vehicle_set_window":
                 raise TimeoutError("副驾车窗回执超时")
-            return apply_action(operation_id, tool, arguments, updates)
+            return apply_action(operation_id, tool, arguments, updates, **kwargs)
 
         with patch.object(self.store, "apply_vehicle_action", side_effect=apply_with_window_timeout):
             result = await self.api("/api/commands", {"text": "空调调到 22 度，副驾车窗开一半"})

@@ -18,24 +18,28 @@ from uuid import uuid4
 from ..adapters.model_api import ModelAPIError
 from ..adapters.memory_store import MemoryStore, Session
 from ..adapters.sqlite_store import Run, SqliteStore, StoreConflict, TERMINAL_RUN_STATUSES
+from ..agents.experiment import ExperimentConfig
 from ..agents.roles import ModelPort
 from ..agents.tools import MapProvider
 from ..bootstrap import build, build_memory
 from ..cabin.conversation import ConversationTurn
+from ..cabin.knowledge import KnowledgeSearch
 from ..cabin.media import MediaCommands
 from ..cabin.navigation_summary import summarize_navigation
 from ..cabin.task_trace import build_task_nodes
+from ..cabin.tool_trace import conversation_tool_calls
 from ..mcp.media_client import connect_media
 from ..skills.evolution import SkillStore
 
 
 _FRONTEND = Path(__file__).with_name("frontend")
 _ASSETS = {
-    "/": ("index.html", "text/html"),
-    "/index.html": ("index.html", "text/html"),
-    "/styles.css": ("styles.css", "text/css"),
-    "/app.js": ("app.js", "text/javascript"),
-    "/map.js": ("map.js", "text/javascript"),
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/index.html": ("index.html", "text/html; charset=utf-8"),
+    "/favicon.png": ("favicon.png", "image/png"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/map.js": ("map.js", "text/javascript; charset=utf-8"),
 }
 _MAX_BODY_BYTES = 16_384
 _MAX_COMMAND_LENGTH = 1_000
@@ -69,23 +73,33 @@ class _CabinApplication:
         media: MediaCommands | None = None,
         memory_driver: str | None = None,
         memory_key: str | None = None,
+        experiment: ExperimentConfig | None = None,
+        knowledge: KnowledgeSearch | None = None,
     ) -> None:
         self.store = store
         self.backend = backend
         self.navigation_provider = "amap" if map_provider is not None else "simulated"
         self.navigation_origin = default_origin
-        self.commands, self.workflow = build(
-            store, model, model_timeout=model_timeout, run_timeout=run_timeout,
-            map_provider=map_provider, default_origin=default_origin, skills=skills,
-            media=media,
-        )
+        self.memory = None
+        if isinstance(store, MemoryStore):
+            self.memory = build_memory(
+                store, model, model_timeout=model_timeout, run_timeout=run_timeout,
+                map_provider=map_provider, default_origin=default_origin, skills=skills, media=media, experiment=experiment,
+                knowledge=knowledge,
+            )
+            self.commands, self.workflow = self.memory.commands, self.memory.workflow
+        else:
+            self.commands, self.workflow = build(
+                store, model, model_timeout=model_timeout, run_timeout=run_timeout,
+                map_provider=map_provider, default_origin=default_origin, skills=skills, media=media, experiment=experiment,
+                knowledge=knowledge,
+            )
         self._requests: set[asyncio.Task] = set()
         self._runs: dict[str, asyncio.Task] = {}
         self._turns: set[str] = set()
         self.demo_generation = uuid4().hex if demo_mode else None
         self._reset_task: asyncio.Task | None = None
         self._closing = False
-        self.memory = build_memory(store) if isinstance(store, MemoryStore) else None
         self.memory_driver = memory_driver
         self.memory_key = memory_key
 
@@ -115,7 +129,9 @@ class _CabinApplication:
                 session, new_token = self.memory.store.open_session()
             conversation_id = session.session_id
             for expired, task_id in self.memory.store.expire_tasks():
-                run = self.memory.store.stop_navigation(expired, task_id, expired=True)
+                run = self.memory.store.stop_navigation(
+                    expired, task_id, expired=True, timeout_seconds=self.commands.run_timeout,
+                )
                 if run:
                     self._schedule_memory(expired, task_id, run.task_id)
         with self.store.read_snapshot():
@@ -130,6 +146,10 @@ class _CabinApplication:
             for node in conversation_nodes:
                 if node["status"] == "running" and node["turn_id"] not in (self.memory.turns if self.memory else self._turns):
                     node.update(status="interrupted", message="话轮未记录结果")
+            tool_calls = conversation_tool_calls(conversation_nodes)
+            if not self.memory:
+                tool_calls.extend(self.store.recent_tool_calls())
+            tool_calls.sort(key=lambda call: call["at"], reverse=True)
             snapshot = {
                 "trip": trip.to_dict() if trip else None,
                 "run": asdict(run) if run else None,
@@ -137,7 +157,7 @@ class _CabinApplication:
                 "task_nodes": nodes,
                 "conversation_nodes": conversation_nodes,
                 "events": events[-_EVENT_LIMIT:],
-                "tool_calls": [] if self.memory else self.store.recent_tool_calls(),
+                "tool_calls": tool_calls[:15],
                 "vehicle_actions": [] if self.memory else self.store.recent_vehicle_actions(),
                 "vehicle": self.store.get_vehicle_state(),
                 "navigation_provider": self.navigation_provider,
@@ -177,8 +197,14 @@ class _CabinApplication:
                     "conversation_id": turn.conversation_id, "turn_id": turn.turn_id}
         if submission.vehicle_result is not None:
             response["vehicle_result"] = submission.vehicle_result
+        if submission.knowledge_sources:
+            response["knowledge_sources"] = [asdict(source) for source in submission.knowledge_sources]
         if submission.summary is not None:
             response["summary"] = submission.summary.to_dict()
+        if submission.intent_batch is not None:
+            response["intent_result"] = submission.intent_batch.summary()
+        if submission.worker_results:
+            response["worker_results"] = list(submission.worker_results)
         if turn.media_choice is not None:
             response["media_choice"] = turn.media_choice
         if submission.dialogue_failed:
@@ -450,12 +476,12 @@ class _CabinHandler(BaseHTTPRequestHandler):
         self._json(status, {"error": message})
 
     def _json(self, status: HTTPStatus, data: dict) -> None:
-        self._write(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json")
+        self._write(status, json.dumps(data, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
 
     def _write(self, status: HTTPStatus, data: bytes, content_type: str) -> None:
         try:
             self.send_response(status)
-            self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -484,18 +510,25 @@ async def run_web(
     memory_mode: bool = False,
     memory_driver: str | None = None,
     memory_key: str | None = None,
+    experiment: ExperimentConfig | None = None,
+    knowledge: KnowledgeSearch | None = None,
 ) -> None:
     store = MemoryStore(db) if memory_mode else SqliteStore(db)
     try:
+        media = None if demo_mode else MediaCommands(
+            lambda: connect_media(db, memory_mode=memory_mode), store,
+            catalog="netease" if memory_mode else None,
+        )
         application = _CabinApplication(
             store, model, backend=backend, model_timeout=model_timeout, run_timeout=run_timeout,
             map_provider=map_provider, default_origin=default_origin, demo_mode=demo_mode, skills=skills,
-            media=None if demo_mode or memory_mode else MediaCommands(lambda: connect_media(db), store),
-            memory_driver=memory_driver, memory_key=memory_key,
+            media=media, knowledge=knowledge,
+            memory_driver=memory_driver, memory_key=memory_key, experiment=experiment,
         )
         loop = asyncio.get_running_loop()
         try:
-            server = _CabinServer(port, application, loop, 2 * model_timeout + 19)
+            search_timeout = knowledge.timeout if knowledge is not None else 0
+            server = _CabinServer(port, application, loop, 5 * model_timeout + 2 * search_timeout + 35)
         except OSError as error:
             raise RuntimeError(
                 f"无法监听 127.0.0.1:{port}。请检查端口占用，或用 --port 指定其他端口。"

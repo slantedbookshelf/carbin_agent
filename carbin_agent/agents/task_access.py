@@ -7,6 +7,29 @@ from typing import Any
 
 
 @dataclass(frozen=True)
+class ToolTask:
+    """A scoped, single tool invocation delegated by the cabin runtime."""
+
+    scope: str
+    step_id: str
+    tool: str
+    payload: str
+    writes: bool
+
+    @classmethod
+    def create(cls, scope: str, step_id: str, tool: str, arguments: dict, *, writes: bool) -> "ToolTask":
+        return cls(scope, step_id, tool, json.dumps(arguments, sort_keys=True, ensure_ascii=False, allow_nan=False), writes)
+
+    @property
+    def arguments(self) -> dict:
+        return json.loads(self.payload)
+
+    @property
+    def digest(self) -> str:
+        return hashlib.sha256(json.dumps(asdict(self), sort_keys=True).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
 class WorkerTask:
     task_id: str
     step_id: str
@@ -87,3 +110,8 @@ class TaskAuthorization:
         ):
             raise ValueError("Invalid worker authorization record")
         return cls(digest, value["allowed"], value["reason"])
+
+
+def authorize_navigation_read(request: WorkerAuthorizationRequest) -> TaskAuthorization:
+    allowed = request.tool in {"map", "traffic"} and request.revision > 0 and request.stop_count > 0
+    return TaskAuthorization(request.task_digest, allowed, "" if allowed else "子任务超出导航取证授权范围")

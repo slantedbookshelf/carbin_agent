@@ -1,4 +1,4 @@
-"""Backup, restore, and check a local cabin memory database."""
+"""Maintain a local cabin memory database."""
 
 import argparse
 from contextlib import closing
@@ -104,16 +104,44 @@ def restore_backup(snapshot: Path, journal: Path, destination: Path) -> dict:
             retired = recovered.prepare_restored_copy()
         with closing(_read_only(staged)) as check:
             _verify(check)
-        os.link(staged_journal, destination_journal)
-        try:
-            os.link(staged, destination)
-        except OSError:
-            if destination_journal.exists() and destination_journal.samefile(staged_journal):
-                destination_journal.unlink()
-            raise
+        _publish_memory_pair(staged, destination, destination_journal)
     return {"database": str(destination), "deletion_journal": str(destination_journal),
             "deletion_markers_applied": latest - previous, "tasks_archived": retired,
             "elapsed_ms": round((perf_counter() - started) * 1000, 2)}
+
+
+def _publish_memory_pair(staged: Path, destination: Path, destination_journal: Path) -> None:
+    staged_journal = deletion_journal_path(staged)
+    os.link(staged_journal, destination_journal)
+    try:
+        os.link(staged, destination)
+    except OSError:
+        if destination_journal.exists() and destination_journal.samefile(staged_journal):
+            destination_journal.unlink()
+        raise
+
+
+def migrate_legacy(source: Path, destination: Path) -> dict:
+    """Preserve legacy history in a new database without assigning it to a driver."""
+    destination = _new_destination(destination)
+    journal = _new_destination(deletion_journal_path(destination))
+    with TemporaryDirectory(prefix=".carbin-migrate-", dir=destination.parent) as directory:
+        staged = Path(directory) / "migrated.sqlite3"
+        _copy_database(source, staged)
+        with closing(_read_only(staged)) as copy:
+            _verify(copy)
+            tables = {row[0] for row in copy.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"trips", "runs", "conversations"}.issubset(tables) or "memory_schema" in tables:
+                raise ValueError("迁移源需要是旧版座舱数据库")
+            latest = copy.execute("SELECT state FROM trips ORDER BY rowid DESC LIMIT 1").fetchone()
+            if latest and json.loads(latest[0])["status"] not in {"completed", "cancelled"}:
+                raise ValueError("请先在旧版入口完成或取消当前行程")
+        with closing(MemoryStore(staged, _import_legacy=True)):
+            pass
+        with closing(_read_only(staged)) as copy:
+            _verify(copy)
+        _publish_memory_pair(staged, destination, journal)
+    return {"database": str(destination), "deletion_journal": str(journal)}
 
 
 def check_database(database: Path, *, samples: int = 50) -> dict:
@@ -152,6 +180,9 @@ def main() -> int:
     restore.add_argument("snapshot", type=Path)
     restore.add_argument("database", type=Path)
     restore.add_argument("--deletion-journal", required=True, type=Path)
+    migrate = commands.add_parser("migrate-legacy", help="复制旧版座舱数据库并初始化工作记忆")
+    migrate.add_argument("source", type=Path)
+    migrate.add_argument("database", type=Path)
     check = commands.add_parser("check", help="检查数据库、查询基线和清理积压")
     check.add_argument("database", type=Path)
     check.add_argument("--samples", default=50, type=int)
@@ -165,6 +196,8 @@ def main() -> int:
             result = create_backup(args.database, args.snapshot)
         elif args.command == "restore":
             result = restore_backup(args.snapshot, args.deletion_journal, args.database)
+        elif args.command == "migrate-legacy":
+            result = migrate_legacy(args.source, args.database)
         elif args.command == "deliver-events":
             _verify_source(args.database, snapshot=False)
             with closing(MemoryStore(args.database)) as store:

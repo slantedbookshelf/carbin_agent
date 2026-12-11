@@ -109,7 +109,7 @@ class TrafficEvidenceView:
             _timestamp(result.get("collected_at")), _nonnegative_int(result.get("delay_minutes")),
         )
 
-
+# 把当前行程和待审核的导航方案整理成一个只读的数据对象，交给 Critic Agent 进行审核。
 @dataclass(frozen=True, slots=True)
 class CriticReviewView:
     revision: int

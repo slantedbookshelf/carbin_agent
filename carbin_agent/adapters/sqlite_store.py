@@ -58,13 +58,22 @@ def _step_record(row: sqlite3.Row) -> StepRecord:
 
 
 class SqliteStore:
-    def __init__(self, path: str | Path, *, memory_mode: bool = False) -> None:
+    def __init__(
+        self, path: str | Path, *, memory_mode: bool = False, accept_legacy_data: bool = True,
+    ) -> None:
         self._db = sqlite3.connect(path, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._memory_mode = memory_mode
-        if not memory_mode and self._is_memory_database():
+        is_memory = self._is_memory_database()
+        if not memory_mode and is_memory:
             self._db.close()
-            raise ValueError("此数据库需要通过 --memory 打开")
+            raise ValueError("此数据库需要通过 --web 或 --memory 打开")
+        if memory_mode and not is_memory and not accept_legacy_data:
+            tables = {row[0] for row in self._db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            legacy_tables = tables & {"trips", "conversations", "vehicle_state", "tool_calls", "media_choices"}
+            if any(self._db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() for table in legacy_tables):
+                self._db.close()
+                raise ValueError("这是旧版座舱数据库，请用 memory_maintenance migrate-legacy 迁移到新文件")
         self._db.execute("PRAGMA foreign_keys = ON")
         self._db.executescript(
             """
@@ -116,6 +125,10 @@ class SqliteStore:
                 binding TEXT NOT NULL,
                 pin TEXT NOT NULL,
                 PRIMARY KEY (task_id, binding)
+            );
+            CREATE TABLE IF NOT EXISTS run_experiments (
+                task_id TEXT PRIMARY KEY REFERENCES runs(task_id) ON DELETE CASCADE,
+                snapshot TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS navigation_receipts (
                 operation_id TEXT PRIMARY KEY,
@@ -295,16 +308,17 @@ class SqliteStore:
         )
         return [json.loads(row["receipt"]) for row in rows]
 
+    def vehicle_receipt(self, operation_id: str) -> dict | None:
+        row = self._db.execute("SELECT receipt FROM vehicle_receipts WHERE operation_id = ?", (operation_id,)).fetchone()
+        return json.loads(row["receipt"]) if row else None
+
     def apply_vehicle_action(
         self, operation_id: str, tool: str, arguments: dict, updates: dict[str, bool | int],
         *, expected_revision: int | None = None,
     ) -> dict:
         with self._write():
-            row = self._db.execute(
-                "SELECT receipt FROM vehicle_receipts WHERE operation_id = ?", (operation_id,),
-            ).fetchone()
-            if row:
-                receipt = json.loads(row["receipt"])
+            receipt = self.vehicle_receipt(operation_id)
+            if receipt is not None:
                 if receipt["tool"] != tool or receipt["arguments"] != arguments:
                     raise StoreConflict("该车控动作 ID 已关联另一条指令")
                 return receipt
@@ -347,15 +361,16 @@ class SqliteStore:
         timeout_seconds: float = 30,
         max_attempts: int = 40,
         intent: dict | None = None,
+        experiment: dict | None = None,
     ) -> Run | None:
         if run_kind is not None and (not run_kind or timeout_seconds <= 0 or max_attempts < 1):
             raise ValueError("运行类型、期限与尝试预算必须有效")
         with self._write():
-            return self._save_trip(previous, trip, run_kind, timeout_seconds, max_attempts, intent)
+            return self._save_trip(previous, trip, run_kind, timeout_seconds, max_attempts, intent, experiment)
 
     def _save_trip(
         self, previous: Trip | None, trip: Trip, run_kind: str | None,
-        timeout_seconds: float, max_attempts: int, intent: dict | None,
+        timeout_seconds: float, max_attempts: int, intent: dict | None, experiment: dict | None = None,
     ) -> Run | None:
         """Save the trip and its run inside the caller's write transaction."""
         if previous is None or previous.trip_id != trip.trip_id:
@@ -386,8 +401,19 @@ class SqliteStore:
         detail = {"kind": run_kind, "revision": trip.revision}
         if intent is not None:
             detail["intent"] = intent
+        if experiment is not None:
+            self._db.execute("INSERT INTO run_experiments VALUES (?, ?)", (task_id, _encode(experiment)))
+            detail["experiment"] = experiment["settings"] | {"evaluator": experiment["evaluator"]}
+            if pin := experiment["critic_skill"]:
+                detail["experiment"]["skill"] = {
+                    "version_id": pin["version_id"], "content_sha256": pin["artifact"]["content_sha256"],
+                }
         self._event(task_id, "run_created", detail)
         return self._require_run(task_id)
+
+    def get_run_experiment(self, task_id: str) -> dict | None:
+        row = self._db.execute("SELECT snapshot FROM run_experiments WHERE task_id = ?", (task_id,)).fetchone()
+        return json.loads(row["snapshot"]) if row else None
 
     def get_run(self, task_id: str) -> Run | None:
         row = self._db.execute(

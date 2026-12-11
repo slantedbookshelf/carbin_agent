@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from ..adapters.sqlite_store import BudgetExceeded, Run, StepRecord
 
 
+# Protocol 定义了一个操作存储的接口，要求实现 get_step、begin_step、complete_step 和 fail_step 方法。
 class OperationStore(Protocol):
     def get_step(self, task_id: str, step_id: str) -> StepRecord | None: ...
 

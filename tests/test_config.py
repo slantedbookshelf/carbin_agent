@@ -61,6 +61,7 @@ class ConfigTests(unittest.IsolatedAsyncioTestCase):
             model="fixture-model",
             timeout=12.0,
             json_mode=False,
+            intent_context_token_budget=1200,
         )
         self.assertTrue(Path("configured.sqlite3").is_file())
         self.assertFalse(Path(".carbin.sqlite3").exists())
@@ -82,7 +83,17 @@ class ConfigTests(unittest.IsolatedAsyncioTestCase):
             model="fixture-model",
             timeout=4.5,
             json_mode=True,
+            intent_context_token_budget=1200,
         )
+
+    def test_intent_context_budget_is_configurable(self):
+        self.config_path.write_text(API_CONFIG + "intent_context_token_budget = 400\n", encoding="utf-8")
+        with patch("carbin_agent.config.OpenAICompatibleModel", wraps=OpenAICompatibleModel) as make_model:
+            load_api_model(load_local_config())
+        self.assertEqual(make_model.call_args.kwargs["intent_context_token_budget"], 400)
+        self.config_path.write_text(API_CONFIG + "intent_context_token_budget = true\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "intent_context_token_budget"):
+            load_api_model(load_local_config())
 
     async def test_command_line_overrides_config_backend_and_database(self):
         self.config_path.write_text(API_CONFIG, encoding="utf-8")
@@ -94,6 +105,41 @@ class ConfigTests(unittest.IsolatedAsyncioTestCase):
         make_model.assert_not_called()
         self.assertTrue(explicit_db.is_file())
         self.assertFalse(Path("configured.sqlite3").exists())
+
+    async def test_web_defaults_to_memory_with_the_same_model_and_map_configuration(self):
+        self.config_path.write_text(API_CONFIG + """
+[navigation]
+amap_key = "fixture-map-key"
+city = "北京"
+origin = "北京南站"
+
+[knowledge]
+bocha_api_key = "fixture-bocha-key"
+timeout_seconds = 7
+""", encoding="utf-8")
+        for memory in (False, True):
+            with self.subTest(memory=memory), patch("carbin_agent.web.server.run_web") as run_web:
+                await run_cli(self.args(memory=memory, web=True, command=None, port=8765, memory_driver=None))
+                run_web.assert_awaited_once()
+                args, options = run_web.await_args
+                self.assertEqual(args[0], Path(".carbin.memory.sqlite3"))
+                self.assertIsInstance(args[1], OpenAICompatibleModel)
+                self.assertEqual(options["backend"], "api")
+                self.assertTrue(options["memory_mode"])
+                self.assertIsNotNone(options["map_provider"])
+                self.assertEqual(options["default_origin"], "北京南站")
+                self.assertEqual(options["experiment"].skill_mode, "fixed")
+                self.assertEqual(options["knowledge"].timeout, 7)
+
+    def test_loads_and_validates_an_experiment_group(self):
+        self.config_path.write_text('[experiment]\nname = "without-worker"\nworker = false\n', encoding="utf-8")
+        experiment = load_local_config().experiment
+        self.assertEqual(experiment.name, "without-worker")
+        self.assertFalse(experiment.worker)
+        self.assertTrue(experiment.security and experiment.critic)
+        self.config_path.write_text('[experiment]\ncritic = false\nskill_mode = "evolving"\n', encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Critic"):
+            load_local_config()
 
     async def test_offline_demo_does_not_load_local_config(self):
         self.config_path.write_text("malformed config [", encoding="utf-8")

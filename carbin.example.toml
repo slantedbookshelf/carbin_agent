@@ -1,6 +1,6 @@
 # 填写 [model] 后，将 backend 改为 "api" 以默认使用真实模型。
 backend = "fake"
-# db = ".carbin.api.sqlite3"
+# db = ".carbin.api.sqlite3" # 普通命令行数据库。Web 用 --db 指定其他记忆库。
 
 [model]
 base_url = "https://api.example.com/v1"
@@ -8,6 +8,7 @@ name = ""
 api_key = ""
 timeout_seconds = 30
 json_mode = "json_object"
+intent_context_token_budget = 1200 # 意图识别附带上下文的估算 Token 上限
 
 [navigation]
 amap_key = "" # 高德 Web 服务 API Key，或通过 CARBIN_AMAP_KEY 环境变量提供
@@ -18,3 +19,14 @@ timeout_seconds = 5
 # [navigation.aliases]
 # "公司" = "杭州市民中心"
 # "家" = "杭州东站"
+
+[knowledge]
+bocha_api_key = ""  # 博查
+timeout_seconds = 10
+
+[experiment]
+name = "baseline"
+worker = true
+security = true
+critic = true
+skill_mode = "fixed" # 使用初始版本。evolving 在新建导航任务时采用已通过评测并发布的版本。

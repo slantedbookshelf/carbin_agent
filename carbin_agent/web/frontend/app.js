@@ -95,8 +95,13 @@
         denied: "已拒绝",
         rework: "需返工",
         pending: "待确认",
+        waiting_user: "等待用户确认",
+        unconfirmed: "回执待确认",
+        queued: "已排队",
+        blocked: "前置操作未完成",
         partial: "部分完成",
         interrupted: "未记录结果",
+        skipped: "已跳过",
         superseded: "已被替代",
         cancelled: "已取消",
     };
@@ -193,6 +198,35 @@
             link.href = isVehicle ? "#vehicle" : "#route";
             bubble.append(link);
         }
+        if (Array.isArray(message.sources) && message.sources.length) {
+            const entries = document.createElement("ul");
+            for (const source of message.sources) {
+                if (!source || typeof source.title !== "string" || typeof source.url !== "string") continue;
+                let url;
+                try {
+                    url = new URL(source.url);
+                } catch {
+                    continue;
+                }
+                if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) continue;
+                const item = document.createElement("li");
+                const link = createText("a", "message-link", source.title);
+                link.href = url.href;
+                link.target = "_blank";
+                link.rel = "noopener noreferrer";
+                item.append(link);
+                if (typeof source.excerpt === "string" && source.excerpt) {
+                    item.append(createText("p", "", source.excerpt));
+                }
+                entries.append(item);
+            }
+            if (entries.childElementCount) {
+                const details = document.createElement("details");
+                details.className = "message-sources";
+                details.append(createText("summary", "", `查看来源（${entries.childElementCount}）`), entries);
+                bubble.append(details);
+            }
+        }
         historyNode.append(bubble);
         return bubble;
     }
@@ -201,8 +235,8 @@
         historyNode.scrollTop = historyNode.scrollHeight;
     }
 
-    function addMessage(role, text, area, persist = true) {
-        const message = { role, text, area };
+    function addMessage(role, text, area, persist = true, sources) {
+        const message = { role, text, area, sources };
         if (!persist) {
             renderMessage(message).dataset.ephemeralMessage = "";
             const ephemeral = historyNode.querySelectorAll("[data-ephemeral-message]");
@@ -462,12 +496,13 @@
 
     function describeStep(id) {
         const [kind, phase, tool, authorizedTool] = (id || "").split(":");
-        if (kind === "security" && phase === "authorize") {
-            return `Security 授权 · ${toolLabels[authorizedTool] || "工具"}`;
+        if (["security", "runtime"].includes(kind) && phase === "authorize") {
+            return `${kind === "security" ? "Security" : "工作流"}授权 · ${toolLabels[authorizedTool] || "工具"}`;
         }
         const roles = {
             lead: "Lead 规划",
             worker: `Worker · ${toolLabels[tool] || "工具"}`,
+            runtime: `工作流 · ${toolLabels[tool] || "工具"}`,
             security: "Security 审核",
             critic: "Critic 审查",
             navigation: "模拟导航",
@@ -480,8 +515,11 @@
         switch (event.kind) {
             case "run_created":
                 return [detail.kind === "cancel" ? "已接收取消请求" : "已创建路线请求",
-                    `行程 v${detail.revision}`];
+                    [`行程 v${detail.revision}`, detail.experiment?.name].filter(Boolean).join(" · ")];
             case "stage_checkpoint":
+                if (detail.skipped_roles?.length) {
+                    return [phaseLabels[event.node], `已跳过 ${detail.skipped_roles.join("、")}`];
+                }
                 return [phaseLabels[event.node] || "进入执行阶段",
                     (detail.workers || []).map((tool) => toolLabels[tool] || tool).join("、")];
             case "step_started":
@@ -566,7 +604,8 @@
 
         const message = createText("span", "task-node-message", node.message || node.error || "");
         if (node.tool) {
-            message.append(createText("span", "trace-tag", `本地工具 · ${node.tool.name}`));
+            const source = node.tool.source === "http" ? "联网工具" : "本地工具";
+            message.append(createText("span", "trace-tag", [source, node.tool.service, node.tool.name].filter(Boolean).join(" · ")));
         }
         if (node.skill) {
             message.append(createText("span", "trace-tag", `Skill · ${node.skill.name || node.skill.binding}`));
@@ -597,13 +636,14 @@
                 list.append(field);
             }
             detail.push(list);
-        } else if (node.output != null || node.preview != null) {
+        } else if (node.intent_result != null || node.output != null || node.preview != null) {
             const block = document.createElement("section");
             block.className = "trace-detail-block";
             const output = document.createElement("pre");
             output.tabIndex = 0;
-            output.append(createText("code", "", node.preview ?? JSON.stringify(node.output, null, 2)));
-            block.append(createText("h4", "", node.outputLabel || (node.tool ? "工具返回" : "节点输出")), output);
+            output.append(createText("code", "", node.preview ?? JSON.stringify(node.intent_result ?? node.output, null, 2)));
+            const title = node.outputLabel || (node.intent_result ? "语义识别结果" : node.tool ? "工具返回" : "节点输出");
+            block.append(createText("h4", "", title), output);
             detail.push(block);
         }
         row.detail.replaceChildren(...(detail.length ? detail : [createText("p", "", "暂无节点输出")]));
@@ -658,13 +698,15 @@
         const signature = JSON.stringify(calls);
         if (signature === toolCallSignature) return;
         toolCallSignature = signature;
+        const sources = { mcp: "MCP", http: "联网工具", local: "本地工具" };
         renderTraceRows(toolCallList, toolCallRows, calls.map((call) => ({
             id: call.id,
             label: call.tool,
-            role: call.source === "mcp" ? `MCP · ${call.service}` : `本地工具 · ${call.service}`,
+            role: [call.actor, sources[call.source] || "工具", call.service].filter(Boolean).join(" · "),
             status: call.status,
             statusLabel: call.status === "completed" ? "已返回" : undefined,
-            message: typeof call.result?.status === "string" ? call.result.status : call.error,
+            message: typeof call.result?.status === "string" ? call.result.status
+                : Number.isInteger(call.result?.result_count) ? `返回 ${call.result.result_count} 条结果` : call.error,
             error: call.error,
             at: call.at,
             duration_ms: call.duration_ms,
@@ -959,7 +1001,7 @@
                 }
             }
             addMessage(summary?.outcome === "failed" || result.dialogue_failed ? "error" : "assistant",
-                message, replyArea, !result.personal_memory);
+                message, replyArea, !result.personal_memory, result.knowledge_sources);
             if (result.memory_export) downloadMemory(result.memory_export);
             if (routeAction || result.task_id) {
                 setRouteFeedback("", "idle");

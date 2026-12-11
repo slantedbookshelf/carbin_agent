@@ -8,10 +8,13 @@ import tomllib
 from typing import TYPE_CHECKING, Any
 
 from .adapters.model_api import OpenAICompatibleModel
+from .agents.experiment import ExperimentConfig
 from .agents.roles import ModelPort
+from .cabin.intent_context import INTENT_CONTEXT_TOKEN_BUDGET
 
 if TYPE_CHECKING:
     from .adapters.amap import AmapProvider
+    from .adapters.bocha import BochaSearch
 
 
 _DEMO_CITY = "杭州"
@@ -29,6 +32,8 @@ class LocalConfig:
     db: Path = Path(".carbin.sqlite3")
     model: dict[str, Any] = field(default_factory=dict, repr=False)
     navigation: dict[str, Any] = field(default_factory=dict, repr=False)
+    experiment: ExperimentConfig | None = None
+    knowledge: dict[str, Any] = field(default_factory=dict, repr=False)
 
 
 def load_local_config(path: Path = Path("carbin.local.toml")) -> LocalConfig:
@@ -53,7 +58,30 @@ def load_local_config(path: Path = Path("carbin.local.toml")) -> LocalConfig:
     navigation = values.get("navigation", {})
     if not isinstance(navigation, dict):
         raise ValueError("配置项 navigation 需要使用 [navigation] 表")
-    return LocalConfig(backend=backend, db=Path(db), model=model, navigation=navigation)
+    knowledge = values.get("knowledge", {})
+    if not isinstance(knowledge, dict):
+        raise ValueError("配置项 knowledge 需要使用 [knowledge] 表")
+    experiment = ExperimentConfig.from_dict(values["experiment"]) if "experiment" in values else None
+    return LocalConfig(
+        backend=backend, db=Path(db), model=model, navigation=navigation, experiment=experiment, knowledge=knowledge,
+    )
+
+
+def load_knowledge_search(config: LocalConfig) -> "BochaSearch | None":
+    from .adapters.bocha import BochaSearch
+
+    key = os.environ.get("BOCHA_API_KEY", "").strip() or config.knowledge.get("bocha_api_key", "")
+    if not isinstance(key, str):
+        raise ValueError("配置项 knowledge.bocha_api_key 需要是字符串")
+    key = key.strip()
+    if not key:
+        return None
+    if any(char.isspace() or not char.isascii() or not char.isprintable() for char in key):
+        raise ValueError("博查 API Key 格式无效")
+    timeout = config.knowledge.get("timeout_seconds", 10)
+    if type(timeout) not in {int, float} or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("配置项 knowledge.timeout_seconds 需要是有限的正数")
+    return BochaSearch(key, timeout=timeout)
 
 
 def navigation_origin(config: LocalConfig) -> str:
@@ -129,5 +157,6 @@ def load_api_model(config: LocalConfig) -> tuple[ModelPort, float]:
         model=values["name"],
         timeout=timeout,
         json_mode=json_mode == "json_object",
+        intent_context_token_budget=config.model.get("intent_context_token_budget", INTENT_CONTEXT_TOKEN_BUDGET),
     )
     return model, timeout

@@ -1,4 +1,4 @@
-"""Durable working memory for the opt-in cabin simulator."""
+"""Durable working memory for the cabin simulator."""
 
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -68,15 +68,12 @@ class RunLeaseLost(StoreConflict):
 
 
 class MemoryStore(SqliteStore):
-    def __init__(self, path, *, clock=time) -> None:
-        super().__init__(path, memory_mode=True)
+    def __init__(self, path, *, clock=time, _import_legacy: bool = False) -> None:
+        super().__init__(path, memory_mode=True, accept_legacy_data=_import_legacy)
         self._deletion_journal: DeletionJournal | None = None
         self.clock = clock
         self.database_name = "内存数据库" if str(path) == ":memory:" else Path(path).name
         try:
-            if not self._is_memory_database() and any(self._db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
-                                                       for table in ("trips", "conversations", "vehicle_state", "tool_calls")):
-                raise ValueError("记忆演示需要单独的数据库，请选用新的 --db 文件")
             self._db.executescript("""
                 BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS memory_schema (version INTEGER PRIMARY KEY CHECK (version = 1));
@@ -316,6 +313,8 @@ class MemoryStore(SqliteStore):
         fields = {"等待输入": _FRAME_NAMES[kind]}
         if kind == "song_title" and slots.get("artist"):
             fields["歌手"] = slots["artist"][:80]
+        if kind == "climate_temperature" and slots.get("source_turn_id"):
+            fields["来源话轮"] = slots["source_turn_id"]
         return fields
 
     def open_session(self, driver: str | None = None) -> tuple[Session, str]:
@@ -404,26 +403,32 @@ class MemoryStore(SqliteStore):
                 if receipt["tool"] == "vehicle_set_climate" and "temperature_c" in receipt["arguments"]:
                     self.personal.record_temperature(session, receipt["state"]["climate"]["temperature_c"], receipt["operation_id"])
 
-    def use_vehicle_focus(self, session: Session, field: str) -> bool:
+    def vehicle_focus(self, session: Session, field: str) -> tuple[str, str] | None:
+        focus = self._db.execute(
+            "SELECT source_turn_id, receipts_by_field FROM memory_vehicle_focus WHERE session_id=? AND expires_at>?",
+            (session.session_id, self.clock()),
+        ).fetchone()
+        if focus is None:
+            return None
+        receipt_id = json.loads(focus["receipts_by_field"]).get(field)
+        return (focus["source_turn_id"], receipt_id) if receipt_id else None
+
+    def use_vehicle_focus(self, session: Session, field: str, *, expected_turn_id: str | None = None) -> bool:
         with self._write():
             self.require_session(session)
-            focus = self._db.execute(
-                "SELECT source_turn_id, receipts_by_field FROM memory_vehicle_focus WHERE session_id=? AND expires_at>?",
-                (session.session_id, self.clock()),
-            ).fetchone()
-            if focus is None:
-                return False
-            receipt_id = json.loads(focus["receipts_by_field"]).get(field)
-            if receipt_id is None:
+            focus = self.vehicle_focus(session, field)
+            if focus is None or (expected_turn_id is not None and focus[0] != expected_turn_id):
                 return False
             self._trace("read", "focus", "采用已确认的车控焦点", {
-                "采用字段": _VEHICLE_FIELD_LABELS[field], "来源话轮": focus["source_turn_id"], "回执编号": receipt_id,
+                "采用字段": _VEHICLE_FIELD_LABELS[field], "来源话轮": focus[0], "回执编号": focus[1],
                 "匹配依据": "本轮明确要求调整温度，近期已确认的车控动作包含该字段。",
             }, session=session)
             return True
 
-    def set_frame(self, session: Session, kind: str, slots: dict) -> None:
+    def set_frame(self, session: Session, kind: str, slots: dict, *, expected: dict | None = None) -> None:
         with self._write():
+            if expected is not None and self.frames(session).get(kind) != expected:
+                raise StoreConflict("待回复事项已变化，请重新确认")
             expires_at = self.clock() + 600
             self._db.execute("DELETE FROM memory_frames WHERE expires_at <= ?", (self.clock(),))
             self._db.execute(
@@ -439,8 +444,10 @@ class MemoryStore(SqliteStore):
         if removed.rowcount:
             self._trace("write", "dialogue", "清除待回复事项", {"事项": _FRAME_NAMES[kind]}, session=session, task=task)
 
-    def drop_frame(self, session: Session, kind: str) -> None:
+    def drop_frame(self, session: Session, kind: str, *, expected: dict | None = None) -> None:
         with self._write():
+            if expected is not None and self.frames(session).get(kind) != expected:
+                return
             self._drop_frame(session, kind)
 
     def _consume_frame(self, session: Session, kind: str, expected: dict, *, task=None) -> None:
@@ -463,6 +470,10 @@ class MemoryStore(SqliteStore):
             self.record_trace(context[0], "read", "conversation", "将近期对话提供给闲聊模型",
                               {"已完成话轮": len(history), "范围": "当前会话"})
         return history
+
+    def intent_history(self, session: Session) -> list[dict[str, str]]:
+        self.require_session(session)
+        return super().conversation_history(session.session_id)
 
     def tasks(self, session: Session, *, active_only: bool = False, domain: str | None = None,
               created_session_id: str | None = None, status: str | None = None) -> list[dict]:
@@ -598,18 +609,24 @@ class MemoryStore(SqliteStore):
             self._db.executemany("UPDATE memory_evolution_outbox SET delivered_at=? WHERE event_id=? AND delivered_at IS NULL",
                                  ((self.clock(), event_id) for event_id in event_ids))
 
-    def _launch_leg(self, task, origin: str, previous: Trip | None) -> Run:
+    def _launch_leg(
+        self, task, origin: str, previous: Trip | None, timeout_seconds: float, experiment: dict | None,
+    ) -> Run:
         step = self._db.execute("SELECT goal FROM memory_steps WHERE task_id=? AND position=?",
                                 (task["task_id"], task["current_step"])).fetchone()
         trip = Trip.start(uuid4().hex, origin, (step["goal"],))
-        run = self._save_trip(previous, trip, "route", 30, 40, {"memory_task_id": task["task_id"]})
+        run = self._save_trip(previous, trip, "route", timeout_seconds, 40,
+                              {"memory_task_id": task["task_id"]}, experiment)
         self._db.execute("UPDATE memory_steps SET run_id=? WHERE task_id=? AND position=?",
                          (run.task_id, task["task_id"], task["current_step"]))
         self._db.execute("INSERT INTO memory_progress VALUES (?, ?)", (run.task_id, 1200))
         self._transition(task, "RUNNING", "leg_started", step="RUNNING", run_id=run.task_id)
         return run
 
-    def start_navigation(self, session: Session, origin: str | None, stops: tuple[str, ...]) -> tuple[str, Run]:
+    def start_navigation(
+        self, session: Session, origin: str | None, stops: tuple[str, ...], *, timeout_seconds: float = 30,
+        experiment: dict | None = None,
+    ) -> tuple[str, Run]:
         with self._write():
             if self._db.execute("SELECT 1 FROM memory_tasks WHERE domain='navigation' "
                                 "AND status NOT IN ('COMPLETED','FAILED','CANCELLED','EXPIRED')").fetchone():
@@ -617,7 +634,7 @@ class MemoryStore(SqliteStore):
             previous = self.get_trip()
             self.require_session(session)
             task_id = self._create(session, "navigation", stops, priority=10)
-            run = self._launch_leg(self._task(session, task_id), origin or "公司", previous)
+            run = self._launch_leg(self._task(session, task_id), origin or "公司", previous, timeout_seconds, experiment)
             return task_id, run
 
     def claim_run(self, session: Session, task_id: str, run_id: str) -> str | None:
@@ -627,10 +644,15 @@ class MemoryStore(SqliteStore):
             ready = task["status"] == "RUNNING" or (task["status"] == "WAITING_EVENT" and task["reason"] != "arrival")
             if task["run_id"] != run_id or not ready:
                 return None
+            run = self.get_run(run_id)
+            if run is None:
+                return None
+            now = self.clock()
+            lease_duration = max(35, run.deadline_at - time() + 5)
             result = self._db.execute(
                 "UPDATE memory_tasks SET lease_token=?,lease_until=? WHERE task_id=? "
                 "AND (lease_until IS NULL OR lease_until <= ?)",
-                (token, self.clock() + 35, task_id, self.clock()),
+                (token, now + lease_duration, task_id, now),
             )
             return token if result.rowcount else None
 
@@ -693,7 +715,9 @@ class MemoryStore(SqliteStore):
         if not has_next:
             self.personal.record_completion(session, task["task_id"])
 
-    def continue_navigation(self, session: Session, task_id: str, expected_run_id: str | None = None) -> Run:
+    def continue_navigation(
+        self, session: Session, task_id: str, expected_run_id: str | None = None, *, timeout_seconds: float = 30,
+    ) -> Run:
         with self._write():
             task = self._task(session, task_id)
             if expected_run_id and expected_run_id != task["run_id"]:
@@ -704,9 +728,12 @@ class MemoryStore(SqliteStore):
             if run is None or trip is None or trip.trip_id != run.trip_id or trip.status != "completed":
                 raise StoreConflict("之前的路段尚未确认完成")
             self._transition(task, "READY", "continuation_confirmed")
-            return self._launch_leg(self._task(session, task_id), trip.completed[-1], trip)
+            return self._launch_leg(self._task(session, task_id), trip.completed[-1], trip, timeout_seconds,
+                                    self.get_run_experiment(run.task_id))
 
-    def replace_stop(self, session: Session, task_id: str, old: str, new: str) -> Run | None:
+    def replace_stop(
+        self, session: Session, task_id: str, old: str, new: str, *, timeout_seconds: float = 30,
+    ) -> Run | None:
         with self._write():
             task = self._task(session, task_id)
             if task["status"] not in {"WAITING_EVENT", "WAITING_USER"} or task["reason"] not in {"arrival", "continue"}:
@@ -735,13 +762,18 @@ class MemoryStore(SqliteStore):
             prior, trip = self.get_run(task["run_id"]), self.get_trip()
             if not trip or not prior or (trip.trip_id, trip.revision) != (prior.trip_id, prior.revision):
                 raise StoreConflict("当前路线已变化")
-            run = self._save_trip(trip, trip.replace_stop(old, new), "route", 30, 40, {"memory_task_id": task_id})
+            run = self._save_trip(
+                trip, trip.replace_stop(old, new), "route", timeout_seconds, 40, {"memory_task_id": task_id},
+                self.get_run_experiment(prior.task_id),
+            )
             self._db.execute("UPDATE memory_steps SET run_id=? WHERE task_id=? AND position=?", (run.task_id, task_id, position))
             self._db.execute("INSERT INTO memory_progress VALUES (?,1200)", (run.task_id,))
             self._transition(task, "RUNNING", "current_stop_replaced", step="RUNNING", run_id=run.task_id)
             return run
 
-    def stop_navigation(self, session: Session, task_id: str, *, expired=False) -> Run | None:
+    def stop_navigation(
+        self, session: Session, task_id: str, *, expired=False, timeout_seconds: float = 30,
+    ) -> Run | None:
         with self._write():
             task = self._task(session, task_id)
             if task["status"] in TERMINAL:
@@ -754,7 +786,8 @@ class MemoryStore(SqliteStore):
                 return None
             if trip.status == "cancelling":
                 return prior
-            run = self._save_trip(trip, trip.request_cancel(), "cancel", 30, 40, {"memory_task_id": task_id})
+            run = self._save_trip(trip, trip.request_cancel(), "cancel", timeout_seconds, 40,
+                                 {"memory_task_id": task_id}, self.get_run_experiment(prior.task_id))
             self._db.execute("UPDATE memory_tasks SET lease_token=NULL,lease_until=NULL WHERE task_id=?", (task_id,))
             if task["status"] == "RUNNING":
                 self._transition(task, "WAITING_EVENT", "cancel_requested", reason="expiring" if expired else "cancel", run_id=run.task_id)

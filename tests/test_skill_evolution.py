@@ -7,8 +7,10 @@ from unittest.mock import AsyncMock, patch
 
 from carbin_agent.adapters.model_api import OpenAICompatibleModel
 from carbin_agent.adapters.sqlite_store import SqliteStore
+from carbin_agent.agents.experiment import ExperimentConfig
 from carbin_agent.agents.roles import FakeModel
 from carbin_agent.agents.tools import SimulatedNavigation, ToolGateway, simulated_readers
+from carbin_agent.bootstrap import build
 from carbin_agent.cabin.workflow import CabinCommands, TripWorkflow
 from carbin_agent.skills.cli import evaluate
 from carbin_agent.skills.critic import (
@@ -107,6 +109,37 @@ class SkillEvolutionTests(unittest.IsolatedAsyncioTestCase):
             result = trips.get_step(run.task_id, "critic:0").result
             self.assertEqual(result["skill"]["version_id"], self.base["version_id"])
             self.assertTrue(result["allowed"])
+
+    async def test_fixed_and_evolving_share_a_baseline_and_pin_before_the_first_step(self):
+        base_id = self.base["version_id"]
+        evolving = ExperimentConfig(name="evolving", skill_mode="evolving")
+        fixed = ExperimentConfig(name="fixed")
+        path = self.root / "experiment.sqlite3"
+        with closing(SqliteStore(path)) as trips:
+            evolving_commands, _ = build(trips, self.model, skills=self.store, experiment=evolving)
+            fixed_commands, _ = build(trips, self.model, skills=self.store, experiment=fixed)
+            self.assertEqual(fixed_commands.navigation_experiment()["critic_skill"],
+                             evolving_commands.navigation_experiment()["critic_skill"])
+            pending = await evolving_commands.submit("/start 公司 家")
+            self.assertIsNone(trips.get_step(pending.task_id, "lead:plan"))
+
+        candidate_id = self.propose_from_feedback()["version_id"]
+        await evaluate(self.store, candidate_id, self.model)
+        self.store.activate(candidate_id, self.model.skill_evaluator)
+
+        with closing(SqliteStore(path)) as trips:
+            _, resumed = build(trips, self.model, skills=self.store, experiment=ExperimentConfig(critic=False))
+            run = await resumed.execute(pending.task_id)
+            self.assertEqual(run.status, "completed", run.error)
+            self.assertEqual(trips.get_step(run.task_id, "critic:0").result["skill"]["version_id"], base_id)
+
+        for config, expected in ((fixed, base_id), (evolving, candidate_id)):
+            with self.subTest(config=config.name), closing(SqliteStore(":memory:")) as trips:
+                commands, workflow = build(trips, self.model, skills=self.store, experiment=config)
+                submission = await commands.submit("/start 公司 家")
+                run = await workflow.execute(submission.task_id)
+                self.assertEqual(run.status, "completed", run.error)
+                self.assertEqual(trips.get_step(run.task_id, "critic:0").result["skill"]["version_id"], expected)
 
     async def test_api_critic_includes_the_candidate_guidance_and_supporting_files(self):
         model = OpenAICompatibleModel(base_url="https://model.example/v1", api_key="fixture-key", model="fixture")
